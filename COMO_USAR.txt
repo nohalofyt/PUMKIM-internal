@@ -1,0 +1,30 @@
+PUMKIM (Among Us) - VERSAO ATUAL
+================================
+
+Arquivos (esta pasta e a unica versao):
+- PUMKIM.exe            -> EXECUTAVEL (loader). Abre, injeta a DLL no Among Us.
+- PUMKIM_internal.dll   -> DLL interna (menu/ESP/funcoes).
+- assets\               -> imagens do menu.
+
+Como usar (executavel):
+1. Abra o Among Us e entre no menu do jogo.
+2. Clique com botao direito em PUMKIM.exe -> "Executar como administrador".
+3. O loader acha o processo "Among Us.exe" e injeta PUMKIM_internal.dll automaticamente.
+4. No jogo: INSERT abre/fecha o menu. END descarrega a DLL.
+
+O que foi endurecido nesta versao (anti-crash):
+- Acoes perigosas (Kill/MurderPlayer/Role/Shapeshift/Vanish/Report/Sabotage/Voto/Fechar reuniao etc.) agora revalidam o estado no momento do clique: partida iniciada, fora de reuniao quando necessario, jogador local vivo, alvo vivo/valido, nao-self, cooldown de kill e ponteiros validos.
+- Kill/MurderPlayer ficou bloqueado na UI fora de contexto (precisa estar em partida, vivo como impostor e com alvo vivo).
+- Rate-limit/anti-spam nas acoes para evitar chamadas repetidas que derrubam o jogo.
+- Chamadas de jogo/memoria continuam protegidas (safe-call/leituras seguras). Se uma acao falhar, o menu mostra erro em vez de fechar o jogo.
+
+Importante (honesto):
+- "MurderPlayer RPC" e "Kill (local)" sao acoes de alto risco do proprio Among Us: dependem da versao/build, do estado da partida e do servidor/host. Esta build esta mapeada para Among Us 26576233.
+- Se voce clicar uma acao arriscada em contexto invalido, ela sera bloqueada; se o jogo rejeitar/variar assinatura, a falha deve ser capturada (sem derrubar o processo na maioria dos casos).
+- Para diagnostico, veja: %TEMP%\PUMKIM_internal.log
+
+Se o Windows bloquear o PUMKIM.exe (mesmo com Defender desligado):
+- Quem bloqueia nesse caso e o Smart App Control (SAC), nao o Defender em tempo real.
+- Desbloqueio: Seguranca do Windows > Controle de aplicativo e do navegador > Configuracoes do Smart App Control > Desativado.
+- Depois rode o PUMKIM.exe de novo (como administrador).
+- Se aparecer SmartScreen ("Windows protegeu o computador"): Mais informacoes > Executar assim mesmo.

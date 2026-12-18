@@ -1,4 +1,4 @@
-﻿#include "menu.hpp"
+#include "menu.hpp"
 #include "esp.hpp"
 #include "../game/state.hpp"
 #include "../game/game_manager.hpp"
@@ -217,6 +217,78 @@ static bool ActionButton(const char* label, bool enabled = true) {
     return pressed;
 }
 
+static bool DangerButton(const char* label, bool enabled = true, bool armed = false) {
+    if (!enabled) ImGui::BeginDisabled();
+    const ImVec4 base = armed ? ImVec4(0.72f, 0.16f, 0.14f, 1.00f) : ImVec4(0.46f, 0.14f, 0.14f, 1.00f);
+    const ImVec4 hov  = armed ? ImVec4(0.86f, 0.22f, 0.18f, 1.00f) : ImVec4(0.60f, 0.18f, 0.18f, 1.00f);
+    const ImVec4 act  = armed ? ImVec4(0.95f, 0.28f, 0.24f, 1.00f) : ImVec4(0.70f, 0.20f, 0.20f, 1.00f);
+    ImGui::PushStyleColor(ImGuiCol_Button, base);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, act);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.94f, 0.94f, 1.0f));
+    if (armed) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.55f, 0.25f, 0.95f));
+    }
+    bool pressed = ImGui::Button(label);
+    if (armed) {
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+    }
+    ImGui::PopStyleColor(4);
+    if (!enabled) ImGui::EndDisabled();
+    return pressed;
+}
+
+static void SectionTitle(const char* title, const char* subtitle = nullptr) {
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.62f, 1.0f), "%s", title);
+    if (subtitle && subtitle[0]) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", subtitle);
+    }
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
+static void ResetRpcArms(UiState& ui) {
+    ui.rpcArmKill = ui.rpcArmMurderPlayer = ui.rpcArmCompleteTask = ui.rpcArmReportBody = false;
+    ui.rpcArmSetRole = ui.rpcArmShapeshift = ui.rpcArmVanish = ui.rpcArmProtect = ui.rpcArmForceAnim = false;
+    ui.rpcArmForceSkip = ui.rpcArmCloseMeeting = false;
+}
+
+static ImVec4 ActionStatusColor(const std::string& status) {
+    if (status == "ok")   return ImVec4(0.40f, 0.90f, 0.50f, 1.0f);
+    if (status == "erro") return ImVec4(1.00f, 0.42f, 0.42f, 1.0f);
+    if (status == "warn" || status == "info") return ImVec4(1.00f, 0.78f, 0.32f, 1.0f);
+    return ImVec4(0.78f, 0.80f, 0.84f, 1.0f);
+}
+
+static const char* ActionStatusPrefix(const std::string& status) {
+    if (status == "ok")   return "OK";
+    if (status == "erro") return "ERRO";
+    if (status == "warn" || status == "info") return "AVISO";
+    return "INFO";
+}
+
+static bool DangerousActionButton(const char* label, bool enabled, bool& armed, bool confirmEnabled,
+                                  const char* confirmHint = "Clique de novo para confirmar") {
+    bool fired = false;
+    if (DangerButton(label, enabled, armed && confirmEnabled)) {
+        if (!confirmEnabled || armed) {
+            fired = true;
+            armed = false;
+        } else {
+            armed = true;
+        }
+    }
+    if (armed && confirmEnabled) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "%s", confirmHint);
+    }
+    return fired;
+}
+
 static const char* StatusLabel(const PlayerSnapshot& p) {
     if (p.disconnected) return "DESCONECTADO";
     if (p.isDead) return "MORTO";
@@ -262,7 +334,7 @@ static std::vector<int> FilteredIndices(const GameSnapshot& snap, const UiState&
     return idx;
 }
 
-static void DrawHeader(const GameSnapshot& snap) {
+static void DrawHeader(const GameSnapshot& snap, const UiState& ui) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
@@ -275,68 +347,135 @@ static void DrawHeader(const GameSnapshot& snap) {
         dl->AddText(ImVec2(pos.x + 14, pos.y + 12), IM_COL32(20,20,20,255), "P");
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + logoSz + 10.f, pos.y + 2.f));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + logoSz + 10.f, pos.y + 1.f));
     ImGui::TextColored(ImVec4(1.0f, 0.541f, 0.239f, 1.0f), "PUMKIM internal");
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + logoSz + 10.f, pos.y + 22.f));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + logoSz + 10.f, pos.y + 21.f));
     ImGui::TextDisabled("Among Us - build 26576233 - IL2CPP x64");
 
-    float rightX = pos.x + w;
     auto pill = [&](const char* text, ImU32 col, float& x) {
         ImVec2 ts = ImGui::CalcTextSize(text);
         float pw = ts.x + 16.f; float ph = 20.f;
         x -= pw;
-        dl->AddRectFilled(ImVec2(x, pos.y + 4.f), ImVec2(x + pw, pos.y + 4.f + ph), col, 10.f);
-        dl->AddText(ImVec2(x + 8.f, pos.y + 6.f), IM_COL32(240,240,240,255), text);
-        x -= 8.f;
+        dl->AddRectFilled(ImVec2(x, pos.y + 2.f), ImVec2(x + pw, pos.y + 2.f + ph), col, 10.f);
+        dl->AddText(ImVec2(x + 8.f, pos.y + 4.f), IM_COL32(242,242,242,255), text);
+        x -= 6.f;
     };
-    float x = rightX;
+
+    float x = pos.x + w;
     pill(snap.attached ? "ANEXADO" : "AGUARDANDO", snap.attached ? IM_COL32(56, 132, 72, 220) : IM_COL32(130, 90, 40, 220), x);
-    char mapBuf[64]; snprintf(mapBuf, sizeof(mapBuf), "Mapa: %s", snap.mapName.empty() ? "Nenhum" : snap.mapName.c_str());
+
+    char playersBuf[48];
+    snprintf(playersBuf, sizeof(playersBuf), "Jogadores: %d", snap.playerCount);
+    pill(playersBuf, IM_COL32(45, 58, 78, 220), x);
+
+    char mapBuf[72];
+    snprintf(mapBuf, sizeof(mapBuf), "Mapa: %s", snap.mapName.empty() ? "Nenhum" : snap.mapName.c_str());
     pill(mapBuf, IM_COL32(45, 58, 78, 220), x);
-    char salaBuf[64]; snprintf(salaBuf, sizeof(salaBuf), "Sala: %s", GameStateName(snap.gameState));
+
+    char salaBuf[64];
+    snprintf(salaBuf, sizeof(salaBuf), "Sala: %s", GameStateName(snap.gameState));
     pill(salaBuf, IM_COL32(45, 58, 78, 220), x);
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + logoSz + 6.f));
+    if (snap.localIsHost) pill("HOST", IM_COL32(92, 72, 28, 230), x);
+    if (snap.inMeeting)   pill("REUNIAO", IM_COL32(120, 52, 40, 230), x);
+
+    // Status bar (estado + feedback da ultima acao)
+    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + logoSz + 8.f));
     ImGui::Separator();
+
+    ImVec4 statusCol = !snap.attached ? ImVec4(0.78f, 0.60f, 0.35f, 1.f)
+                     : snap.inMeeting ? ImVec4(1.00f, 0.62f, 0.38f, 1.f)
+                     : snap.inGame    ? ImVec4(0.40f, 0.90f, 0.50f, 1.f)
+                                      : ImVec4(0.92f, 0.78f, 0.35f, 1.f);
+    const char* statusText = !snap.attached ? "Aguardando anexo ao jogo..."
+                           : snap.inMeeting ? "Reuniao em andamento"
+                           : snap.inGame    ? "Partida em andamento"
+                                            : "Anexado - fora da partida";
+
+    dl->AddCircleFilled(ImVec2(pos.x + 5.f, pos.y + logoSz + 20.f), 4.f, ImGui::ColorConvertFloat4ToU32(statusCol));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + 14.f, pos.y + logoSz + 12.f));
+    ImGui::TextColored(statusCol, "%s", statusText);
+
+    if (!ui.lastAction.empty()) {
+        ImVec4 ac = ActionStatusColor(ui.lastActionStatus);
+        std::string msg = ui.lastAction;
+        if (msg.size() > 88) msg = msg.substr(0, 85) + "...";
+        char rightBuf[180];
+        snprintf(rightBuf, sizeof(rightBuf), "[%s] %s", ActionStatusPrefix(ui.lastActionStatus), msg.c_str());
+        ImVec2 ts = ImGui::CalcTextSize(rightBuf);
+        float rx = pos.x + w - ts.x;
+        if (rx < pos.x + 300.f) rx = pos.x + 300.f;
+        ImGui::SetCursorScreenPos(ImVec2(rx, pos.y + logoSz + 12.f));
+        ImGui::TextColored(ac, "%s", rightBuf);
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + logoSz + 32.f));
     ImGui::Spacing();
 }
 
 static void DrawImpostorBanner(const GameSnapshot& snap) {
     std::vector<const PlayerSnapshot*> impostors;
+    impostors.reserve(4);
     for (const auto& p : snap.players) {
         if (p.isImpostor) impostors.push_back(&p);
     }
 
+    const bool hasData = snap.attached && (!snap.players.empty() || snap.inGame);
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.05f, 0.06f, 0.85f));
-    ImGui::BeginChild("##impostor_banner", ImVec2(avail.x, 54.f), true, ImGuiWindowFlags_NoScrollbar);
+    const float bannerH = 60.f;
+
+    ImVec4 bg     = impostors.empty() ? ImVec4(0.12f, 0.10f, 0.11f, 0.80f) : ImVec4(0.22f, 0.06f, 0.07f, 0.88f);
+    ImVec4 border = impostors.empty() ? ImVec4(0.35f, 0.30f, 0.30f, 0.55f) : ImVec4(0.90f, 0.22f, 0.21f, 0.65f);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+    ImGui::PushStyleColor(ImGuiCol_Border, border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.f);
+    ImGui::BeginChild("##impostor_banner", ImVec2(avail.x, bannerH), true, ImGuiWindowFlags_NoScrollbar);
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p0 = ImGui::GetWindowPos();
     ImVec2 p1 = ImVec2(p0.x + ImGui::GetWindowSize().x, p0.y + ImGui::GetWindowSize().y);
-    dl->AddRect(p0, p1, IM_COL32(229, 57, 53, 160), 6.f, 0, 1.5f);
+    dl->AddRect(p0, p1, ImGui::ColorConvertFloat4ToU32(border), 8.f, 0, 1.2f);
 
-    ImGui::SetCursorPos(ImVec2(10.f, 8.f));
-    ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.40f, 1.0f), "QUEM E O IMPOSTOR");
-    ImGui::SetCursorPos(ImVec2(10.f, 28.f));
+    ImGui::SetCursorPos(ImVec2(12.f, 8.f));
+    ImGui::TextColored(ImVec4(1.0f, 0.46f, 0.44f, 1.0f), "QUEM E O IMPOSTOR");
 
-    if (impostors.empty()) {
-        ImGui::TextDisabled("Sem impostor identificado");
+    char countBuf[40];
+    snprintf(countBuf, sizeof(countBuf), "%d encontrado%s", (int)impostors.size(), impostors.size() == 1 ? "" : "s");
+    ImVec2 csz = ImGui::CalcTextSize(countBuf);
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowSize().x - csz.x - 14.f, 8.f));
+    ImGui::TextDisabled("%s", countBuf);
+
+    ImGui::SetCursorPos(ImVec2(12.f, 32.f));
+    if (!hasData) {
+        ImGui::TextDisabled("Entre em uma partida para identificar os impostores.");
+    } else if (impostors.empty()) {
+        ImGui::TextDisabled("Nenhum impostor identificado ainda.");
     } else {
-        bool first = true;
-        for (auto* imp : impostors) {
-            if (!first) { ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine(); }
-            ImVec4 col = imp->isDead ? ImVec4(0.65f,0.65f,0.65f,1.f) : ImVec4(1.0f,0.35f,0.33f,1.0f);
-            std::string label = imp->name.empty() ? "???" : imp->name;
-            if (imp->isDead) label += " (morto)";
-            if (imp->disconnected) label += " (saiu)";
-            ImGui::TextColored(col, "%s", label.c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("[%s]", RoleName(imp->roleType));
-            first = false;
+        for (size_t i = 0; i < impostors.size(); ++i) {
+            const auto* imp = impostors[i];
+            if (i > 0) { ImGui::SameLine(); ImGui::TextDisabled(" | "); ImGui::SameLine(); }
+
+            ImVec2 dpos = ImGui::GetCursorScreenPos();
+            ImU32 dot = imp->isDead ? IM_COL32(150,150,150,255) : IM_COL32(255,90,88,255);
+            dl->AddCircleFilled(ImVec2(dpos.x + 5.f, dpos.y + 7.f), 4.5f, dot);
+            ImGui::Dummy(ImVec2(14.f, 14.f));
+            ImGui::SameLine(0.f, 2.f);
+
+            ImVec4 nameCol = imp->isDead ? ImVec4(0.68f,0.68f,0.68f,1.f) : ImVec4(1.0f,0.42f,0.40f,1.0f);
+            ImGui::TextColored(nameCol, "%s", imp->name.empty() ? "???" : imp->name.c_str());
+
+            std::string meta = RoleName(imp->roleType);
+            if (imp->isDead) meta += ", morto";
+            if (imp->disconnected) meta += ", saiu";
+            ImGui::SameLine(0.f, 4.f);
+            ImGui::TextDisabled("(%s)", meta.c_str());
         }
     }
+
     ImGui::EndChild();
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
     ImGui::Spacing();
 }
 
@@ -610,82 +749,142 @@ static void DrawMovimentoTab(const GameSnapshot& snap, UiState& ui) {
 }
 
 static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
-    if (ImGui::BeginChild("##acoes_left", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true)) {
+    // Lista de alvos (exceto jogador local)
+    std::vector<const char*> names;
+    std::vector<int> mapIdx;
+    names.reserve(snap.players.size());
+    mapIdx.reserve(snap.players.size());
+    for (int i = 0; i < (int)snap.players.size(); ++i) {
+        if (!snap.players[i].isLocal) {
+            names.push_back(snap.players[i].name.empty() ? "???" : snap.players[i].name.c_str());
+            mapIdx.push_back(i);
+        }
+    }
+    if (ui.rpcTargetPlayerIndex >= (int)names.size()) ui.rpcTargetPlayerIndex = 0;
+    const bool hasTarget = !names.empty();
+    const PlayerSnapshot* target = hasTarget ? &snap.players[mapIdx[ui.rpcTargetPlayerIndex]] : nullptr;
+
+    // Seguranca: troca de alvo/master/confirmacao cancela confirmacoes armadas.
+    static int s_lastRpcTargetIndex = -1;
+    static uintptr_t s_lastRpcTargetPtr = 0;
+    static bool s_lastConfirmDanger = true;
+    static bool s_lastMaster = false;
+    const uintptr_t targetPtr = target ? target->objectPtr : 0;
+    if (ui.rpcTargetPlayerIndex != s_lastRpcTargetIndex || targetPtr != s_lastRpcTargetPtr) {
+        ResetRpcArms(ui);
+        s_lastRpcTargetIndex = ui.rpcTargetPlayerIndex;
+        s_lastRpcTargetPtr = targetPtr;
+    }
+    if (s_lastConfirmDanger != ui.rpcConfirmDanger) {
+        if (!ui.rpcConfirmDanger) ResetRpcArms(ui);
+        s_lastConfirmDanger = ui.rpcConfirmDanger;
+    }
+    if (s_lastMaster != ui.rpcMasterEnabled) {
+        if (!ui.rpcMasterEnabled) ResetRpcArms(ui);
+        s_lastMaster = ui.rpcMasterEnabled;
+    }
+
+    const PlayerSnapshot* local = nullptr;
+    for (const auto& p : snap.players) { if (p.isLocal) { local = &p; break; } }
+    const bool gameReady = snap.attached && snap.inGame && !snap.inMeeting;
+    const bool localAlive = local && !local->isDead;
+    const bool localImpostor = local && local->isImpostor;
+    const bool canKillNow = ui.rpcMasterEnabled && hasTarget && gameReady && localAlive && localImpostor && target && !target->isDead && !target->disconnected;
+
+    if (ImGui::BeginChild("##acoes_left", ImVec2(ImGui::GetContentRegionAvail().x * 0.54f, 0), true)) {
         ImGui::Text("Acoes RPC / Host");
+        ImGui::SameLine();
+        ImGui::TextDisabled("- use com cuidado");
         ImGui::Separator();
+        ImGui::Spacing();
+
         Toggle("Ativar acoes RPC", &ui.rpcMasterEnabled);
-        Toggle("Confirmacao para acoes perigosas", &ui.rpcConfirmDanger);
-        ImGui::Spacing();
+        Toggle("Exigir confirmacao para acoes perigosas", &ui.rpcConfirmDanger, false);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Cancelar confirmacoes")) ResetRpcArms(ui);
 
-        std::vector<const char*> names;
-        std::vector<int> mapIdx;
-        for (int i = 0; i < (int)snap.players.size(); ++i) {
-            if (!snap.players[i].isLocal) { names.push_back(snap.players[i].name.c_str()); mapIdx.push_back(i); }
+        if (!ui.rpcMasterEnabled) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "Acoes bloqueadas: ative o master para habilitar os botoes.");
         }
-        int targetLocal = 0;
-        if (!names.empty()) {
-            if (ui.rpcTargetPlayerIndex >= (int)names.size()) ui.rpcTargetPlayerIndex = 0;
-            ImGui::SetNextItemWidth(220.f);
-            ImGui::Combo("Alvo", &ui.rpcTargetPlayerIndex, names.data(), (int)names.size());
-            targetLocal = mapIdx[ui.rpcTargetPlayerIndex];
+        if (!ui.rpcConfirmDanger) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "Confirmacao desativada: acoes perigosas executam com 1 clique.");
+        }
+
+        SectionTitle("Alvo");
+        if (hasTarget) {
+            ImGui::SetNextItemWidth(260.f);
+            ImGui::Combo("Jogador alvo", &ui.rpcTargetPlayerIndex, names.data(), (int)names.size());
+            if (target) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("| %s | %s", RoleName(target->roleType), StatusLabel(*target));
+            }
         } else {
-            ImGui::TextDisabled("Sem alvo (nenhum outro jogador).");
+            ImGui::TextDisabled("Nenhum outro jogador disponivel na sala.");
         }
 
+        SectionTitle("Acoes letais", "(perigosas)");
+        ImGui::TextDisabled("Afetam diretamente o alvo. Bloqueadas fora de partida/reuniao ou sem impostor vivo.");
         ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Text("Acoes no alvo");
-        bool hasTarget = !names.empty();
-        const PlayerSnapshot* target = hasTarget ? &snap.players[targetLocal] : nullptr;
-
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTarget);
-        if (ActionButton("Kill (MurderPlayer)")) { if (!ui.rpcConfirmDanger || ui.rpcArmKill) { if (target) game::ActionKill(*target); ui.rpcArmKill = false; } else ui.rpcArmKill = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmKill ? "(clique de novo para confirmar)" : "");
-        if (ActionButton("MurderPlayer RPC")) { if (!ui.rpcConfirmDanger || ui.rpcArmMurderPlayer) { if (target) game::ActionMurderPlayer(*target); ui.rpcArmMurderPlayer = false; } else ui.rpcArmMurderPlayer = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmMurderPlayer ? "(confirmar)" : "");
+        ImGui::BeginDisabled(!canKillNow);
+        if (DangerousActionButton("Kill (local / arriscado)", canKillNow, ui.rpcArmKill, ui.rpcConfirmDanger)) {
+            if (target) game::ActionKill(*target);
+        }
+        if (DangerousActionButton("MurderPlayer RPC", canKillNow, ui.rpcArmMurderPlayer, ui.rpcConfirmDanger)) {
+            if (target) game::ActionMurderPlayer(*target);
+        }
         ImGui::EndDisabled();
+        if (ui.rpcMasterEnabled && hasTarget && !canKillNow) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "Kill bloqueado: precisa estar em partida, fora da reuniao, vivo como impostor e com alvo vivo.");
+        }
 
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled);
-        if (ActionButton("Report body")) { if (!ui.rpcConfirmDanger || ui.rpcArmReportBody) { game::ActionReportBody(); ui.rpcArmReportBody = false; } else ui.rpcArmReportBody = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmReportBody ? "(confirmar)" : "");
-        ImGui::EndDisabled();
-
-        ImGui::Spacing();
-        ImGui::Text("Role / habilidade");
-        const char* roleNames[] = { "Tripulante(0)", "Impostor(1)", "Cientista(2)", "Engenheiro(3)", "Anjo(4)", "Metamorfo(5)", "Fantasma Imp(7)", "Noisemaker(8)", "Tracker(10)", "Detetive(12)", "Viper(18)" };
+        SectionTitle("Role e habilidade", "(perigosas)");
+        const char* roleNames[] = { "Tripulante (0)", "Impostor (1)", "Cientista (2)", "Engenheiro (3)", "Anjo Guardiao (4)", "Metamorfo (5)", "Fantasma Impostor (7)", "Noisemaker (8)", "Tracker (10)", "Detetive (12)", "Viper (18)" };
         const uint16_t roleValues[] = { 0,1,2,3,4,5,7,8,10,12,18 };
-        ImGui::SetNextItemWidth(180.f);
-        ImGui::Combo("Role", &ui.rpcRoleToSet, roleNames, IM_ARRAYSIZE(roleNames));
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTarget);
-        if (ActionButton("SetRole no alvo")) { if (!ui.rpcConfirmDanger || ui.rpcArmSetRole) { if (target) game::ActionSetRole(*target, roleValues[ui.rpcRoleToSet]); ui.rpcArmSetRole = false; } else ui.rpcArmSetRole = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmSetRole ? "(confirmar)" : "");
+        ImGui::SetNextItemWidth(220.f);
+        ImGui::Combo("Role para aplicar", &ui.rpcRoleToSet, roleNames, IM_ARRAYSIZE(roleNames));
 
-        if (!names.empty()) {
-            if (ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
-            ImGui::SetNextItemWidth(180.f);
-            ImGui::Combo("Shapeshift como", &ui.rpcShapeshiftTargetIndex, names.data(), (int)names.size());
-            if (ActionButton("Shapeshift")) { if (!ui.rpcConfirmDanger || ui.rpcArmShapeshift) { game::ActionShapeshift(snap.players[mapIdx[ui.rpcShapeshiftTargetIndex]]); ui.rpcArmShapeshift = false; } else ui.rpcArmShapeshift = true; }
-            ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmShapeshift ? "(confirmar)" : "");
+        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTarget || !gameReady);
+        if (DangerousActionButton("Aplicar role no alvo", ui.rpcMasterEnabled && hasTarget && gameReady, ui.rpcArmSetRole, ui.rpcConfirmDanger)) {
+            if (target) game::ActionSetRole(*target, roleValues[ui.rpcRoleToSet]);
         }
 
-        if (ActionButton("Protect alvo")) { if (!ui.rpcConfirmDanger || ui.rpcArmProtect) { if (target) game::ActionProtect(*target); ui.rpcArmProtect = false; } else ui.rpcArmProtect = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmProtect ? "(confirmar)" : "");
+        if (hasTarget) {
+            if (ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
+            ImGui::SetNextItemWidth(220.f);
+            ImGui::Combo("Copiar aparencia de", &ui.rpcShapeshiftTargetIndex, names.data(), (int)names.size());
+            if (DangerousActionButton("Shapeshift", ui.rpcMasterEnabled && hasTarget && gameReady && localImpostor && localAlive, ui.rpcArmShapeshift, ui.rpcConfirmDanger)) {
+                game::ActionShapeshift(snap.players[mapIdx[ui.rpcShapeshiftTargetIndex]]);
+            }
+        }
+
+        if (DangerousActionButton("Proteger alvo (ProtectPlayer)", ui.rpcMasterEnabled && hasTarget && gameReady && localAlive, ui.rpcArmProtect, ui.rpcConfirmDanger)) {
+            if (target) game::ActionProtect(*target);
+        }
         ImGui::EndDisabled();
 
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled);
-        if (ActionButton("Vanish")) { if (!ui.rpcConfirmDanger || ui.rpcArmVanish) { game::ActionVanish(); ui.rpcArmVanish = false; } else ui.rpcArmVanish = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmVanish ? "(confirmar)" : "");
+        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !gameReady || !localAlive);
+        if (DangerousActionButton("Vanish (ficar invisivel)", ui.rpcMasterEnabled && gameReady && localAlive, ui.rpcArmVanish, ui.rpcConfirmDanger)) {
+            game::ActionVanish();
+        }
         ImGui::EndDisabled();
 
+        SectionTitle("Utilitarios", "(uso cuidadoso)");
+        ImGui::TextDisabled("Tambem disparam RPC/estado de jogo; mantenha confirmacao ligada.");
         ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Text("Tasks / animacao");
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled);
-        if (ActionButton("Completar task (idx 0)")) { if (!ui.rpcConfirmDanger || ui.rpcArmCompleteTask) { game::ActionCompleteTask(); ui.rpcArmCompleteTask = false; } else ui.rpcArmCompleteTask = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmCompleteTask ? "(confirmar)" : "");
+        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !gameReady);
+        if (DangerousActionButton("Reportar corpo", ui.rpcMasterEnabled && gameReady && localAlive, ui.rpcArmReportBody, ui.rpcConfirmDanger)) {
+            game::ActionReportBody();
+        }
+        if (DangerousActionButton("Completar task (indice 0)", ui.rpcMasterEnabled && gameReady && localAlive, ui.rpcArmCompleteTask, ui.rpcConfirmDanger)) {
+            game::ActionCompleteTask();
+        }
         ImGui::SetNextItemWidth(120.f);
-        ImGui::InputInt("Anim ID", &ui.rpcAnimId);
-        if (ActionButton("Forcar animacao")) { if (!ui.rpcConfirmDanger || ui.rpcArmForceAnim) { game::ActionForceAnim((uint8_t)ui.rpcAnimId); ui.rpcArmForceAnim = false; } else ui.rpcArmForceAnim = true; }
+        ImGui::InputInt("ID da animacao", &ui.rpcAnimId);
+        if (DangerousActionButton("Forcar animacao", ui.rpcMasterEnabled && gameReady && localAlive, ui.rpcArmForceAnim, ui.rpcConfirmDanger)) {
+            game::ActionForceAnim((uint8_t)ui.rpcAnimId);
+        }
         ImGui::EndDisabled();
     }
     ImGui::EndChild();
@@ -693,27 +892,49 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
     ImGui::SameLine();
 
     if (ImGui::BeginChild("##acoes_right", ImVec2(0, 0), true)) {
-        ImGui::Text("Estado / aviso");
-        ImGui::Separator();
-        ImGui::TextWrapped("Acoes RPC dependem do estado da partida, do seu papel e da validacao do host/servidor. Host ajuda, mas nao garante tudo.");
+        SectionTitle("Seguranca");
+        ImGui::BulletText("Mantenha \"Exigir confirmacao\" ligado.");
+        ImGui::BulletText("Botao vermelho = acao perigosa/disruptiva.");
+        ImGui::BulletText("Trocar o alvo cancela confirmacoes pendentes.");
+        ImGui::BulletText("Acoes de kill sao bloqueadas fora de partida/reuniao.");
+        ImGui::BulletText("RPC depende do estado da partida, papel e validacao do host/servidor.");
         ImGui::Spacing();
-        if (snap.localIsHost) ImGui::TextColored(ImVec4(0.4f,1.f,0.5f,1.f), "Voce parece ser host (heuristica).");
-        else ImGui::TextColored(ImVec4(1.f,0.8f,0.3f,1.f), "Host: nao confirmado/nao.");
-        ImGui::Spacing();
-        ImGui::TextDisabled("Ultima acao:");
-        if (!ui.lastAction.empty()) {
-            ImVec4 c = ImVec4(0.8f,0.8f,0.8f,1.f);
-            if (ui.lastActionStatus == "ok") c = ImVec4(0.4f,1.f,0.5f,1.f);
-            else if (ui.lastActionStatus == "erro") c = ImVec4(1.f,0.4f,0.4f,1.f);
-            ImGui::TextColored(c, "%s", ui.lastAction.c_str());
-        } else {
-            ImGui::TextDisabled("Nenhuma acao ainda.");
+
+        if (snap.localIsHost) ImGui::TextColored(ImVec4(0.40f, 1.0f, 0.55f, 1.0f), "Host: voce parece ser host (heuristica).");
+        else ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.35f, 1.0f), "Host: nao confirmado / provavelmente nao.");
+
+        if (target) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::Text("Alvo atual");
+            ImGui::TextColored(ImVec4(0.95f,0.95f,0.95f,1.f), "%s", target->name.empty() ? "???" : target->name.c_str());
+            ImGui::TextDisabled("Role: %s", RoleName(target->roleType));
+            ImGui::TextDisabled("Status: %s", StatusLabel(*target));
+            ImGui::TextDisabled("Cor: %s", GetPlayerColor(target->colorId).name);
         }
+
         ImGui::Spacing();
         ImGui::Separator();
-        ImGui::Text("Atalho");
+        ImGui::Spacing();
+        ImGui::Text("Ultima acao");
+        if (!ui.lastAction.empty()) {
+            ImVec4 c = ActionStatusColor(ui.lastActionStatus);
+            ImGui::TextColored(c, "[%s]", ActionStatusPrefix(ui.lastActionStatus));
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", ui.lastAction.c_str());
+        } else {
+            ImGui::TextDisabled("Nenhuma acao executada ainda.");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::Text("Atalhos");
         ImGui::BulletText("INSERT: abrir/fechar menu");
         ImGui::BulletText("END: descarregar DLL");
+        ImGui::Spacing();
+        ImGui::TextDisabled("Dica: confira o log para validar envio/erro da RPC.");
     }
     ImGui::EndChild();
 }
@@ -776,10 +997,14 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
         if (ActionButton("Votar")) { game::ActionCastVote(voteIds[ui.voteTargetIndex]); }
         ImGui::SameLine();
         if (ActionButton("Pular (skip)")) { game::ActionSkipVote(); }
-        if (ActionButton("Force Skip All")) { if (!ui.rpcConfirmDanger || ui.rpcArmForceSkip) { game::ActionForceSkip(); ui.rpcArmForceSkip = false; } else ui.rpcArmForceSkip = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmForceSkip ? "(confirmar)" : "");
-        if (ActionButton("Fechar reuniao (RpcClose)")) { if (!ui.rpcConfirmDanger || ui.rpcArmCloseMeeting) { game::ActionCloseMeeting(); ui.rpcArmCloseMeeting = false; } else ui.rpcArmCloseMeeting = true; }
-        ImGui::SameLine(); ImGui::TextDisabled(ui.rpcArmCloseMeeting ? "(confirmar)" : "");
+
+        ImGui::Spacing();
+        if (DangerousActionButton("Forcar Skip All", ui.votingEnabled && ui.rpcMasterEnabled, ui.rpcArmForceSkip, ui.rpcConfirmDanger)) {
+            game::ActionForceSkip();
+        }
+        if (DangerousActionButton("Fechar reuniao (RpcClose)", ui.votingEnabled && ui.rpcMasterEnabled, ui.rpcArmCloseMeeting, ui.rpcConfirmDanger)) {
+            game::ActionCloseMeeting();
+        }
         ImGui::EndDisabled();
 
         ImGui::Spacing();
@@ -801,7 +1026,8 @@ UiState Render(const GameSnapshot& snap, UiState ui) {
     }
 
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowSize(ImVec2(980, 640), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(1020, 680), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(860, 560), ImVec2(1800, 1200));
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
@@ -809,8 +1035,7 @@ UiState Render(const GameSnapshot& snap, UiState ui) {
     bool open = ui.menuOpen;
     if (ImGui::Begin("PUMKIM internal##main", &open, flags)) {
         DrawBackgroundImage(ImGui::GetWindowDrawList(), ImGui::GetWindowPos(), ImGui::GetWindowSize());
-
-        DrawHeader(snap);
+        DrawHeader(snap, ui);
 
         if (ImGui::BeginTabBar("##main_tabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) {
             if (ImGui::BeginTabItem("Impostores")) { ui.activeTab = 0; DrawImpostoresTab(snap, ui); ImGui::EndTabItem(); }

@@ -16,7 +16,7 @@ void Tick();
 // Chamado no thread de render para aplicar toggles locais no jogador local.
 void ApplyLocalPatches(const GameSnapshot& snap);
 
-// Acoes disparadas por botao no menu.
+// Acoes disparadas por botao no menu (revalidam estado/alvo no momento da acao).
 void ActionKill(const PlayerSnapshot& target);
 void ActionMurderPlayer(const PlayerSnapshot& target);
 void ActionCompleteTask();
