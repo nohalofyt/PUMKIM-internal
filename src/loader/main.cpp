@@ -68,6 +68,24 @@ static bool FileExists(const fs::path& p) {
     return fs::exists(p, ec) && fs::is_regular_file(p, ec);
 }
 
+static fs::path ResolveDllPath(int argc, wchar_t** argv) {
+    if (argc >= 3 && argv[2] && argv[2][0]) {
+        return fs::path(argv[2]);
+    }
+
+    const fs::path base = GetExeDir();
+    const fs::path candidates[] = {
+        base / L"PUMKIM_internal.dll",
+        base / L"PUMKIM" / L"PUMKIM_internal.dll",
+        base / L"PUMKIM_internal" / L"PUMKIM_internal.dll",
+        base / L"build-mingw" / L"libPUMKIM_internal.dll",
+    };
+    for (const auto& c : candidates) {
+        if (FileExists(c)) return c;
+    }
+    return candidates[0];
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::wprintf(L"PUMKIM loader\n");
     std::wprintf(L"=============\n\n");
@@ -76,12 +94,7 @@ int wmain(int argc, wchar_t** argv) {
 
     const std::wstring processName = (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : L"Among Us.exe";
 
-    fs::path dllPath;
-    if (argc >= 3 && argv[2] && argv[2][0]) {
-        dllPath = fs::path(argv[2]);
-    } else {
-        dllPath = GetExeDir() / L"PUMKIM_internal.dll";
-    }
+    fs::path dllPath = ResolveDllPath(argc, argv);
 
     std::error_code ec;
     dllPath = fs::weakly_canonical(dllPath, ec);
@@ -96,7 +109,8 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!FileExists(dllPath)) {
         std::fwprintf(stderr, L"[ERRO] DLL nao encontrada: %ls\n", dllPath.c_str());
-        std::fwprintf(stderr, L"Coloque PUMKIM_internal.dll na mesma pasta do loader (ou passe o caminho como 2o argumento).\n");
+        std::fwprintf(stderr, L"Coloque PUMKIM_internal.dll na mesma pasta do PUMKIM.exe (ou dentro da pasta PUMKIM\\).\n");
+        std::fwprintf(stderr, L"Tambem pode passar: PUMKIM.exe \"Among Us.exe\" \"C:\\caminho\\PUMKIM_internal.dll\"\n");
         PauseExit();
         return 1;
     }
@@ -104,7 +118,7 @@ int wmain(int argc, wchar_t** argv) {
     DWORD pid = FindProcessId(processName);
     if (!pid) {
         std::fwprintf(stderr, L"[ERRO] Processo nao encontrado: %ls\n", processName.c_str());
-        std::fwprintf(stderr, L"Abra o Among Us e rode o loader de novo.\n");
+        std::fwprintf(stderr, L"Abra o Among Us e rode o PUMKIM.exe de novo (como administrador).\n");
         PauseExit();
         return 1;
     }
