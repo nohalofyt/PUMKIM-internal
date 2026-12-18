@@ -65,38 +65,6 @@ struct GameSnapshot {
     uint64_t tick{0};
 };
 
-enum class UiAction : uint8_t {
-    None = 0,
-    TeleportToPos,
-    TeleportToPlayer,
-    Kill,
-    MurderPlayer,
-    CompleteTask,
-    ReportBody,
-    SetRole,
-    Protect,
-    Shapeshift,
-    Vanish,
-    ForceAnim,
-    CloseDoors,
-    Sabotage,
-    Repair,
-    CastVote,
-    SkipVote,
-    ForceSkip,
-    CloseMeeting,
-};
-
-struct UiActionRequest {
-    UiAction action{UiAction::None};
-    int targetPlayerIndex{-1};
-    int secondaryPlayerIndex{-1};
-    uint16_t role{0};
-    uint8_t arg8{0};
-    uint8_t arg8b{0};
-    Vec2 pos{};
-};
-
 struct UiState {
     bool menuOpen{true};
     bool menuKeyWasDown{false};

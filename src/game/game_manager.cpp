@@ -15,9 +15,6 @@ namespace pumkim::game {
 
 static uint64_t g_tick = 0;
 static DWORD g_lastTickMs = 0;
-static int g_lastGameState = -1;
-static DWORD g_stateChangeMs = 0;
-static DWORD g_lastGoodPlayerReadMs = 0;
 
 static std::string safeName(uintptr_t netInfo) {
     if (!netInfo) return "???";
@@ -62,9 +59,6 @@ static void countTasks(uintptr_t netInfo, int& done, int& total) {
     }
 }
 
-static bool ptrLooksValid(uintptr_t p) {
-    return p > 0x10000 && p < 0x7FFFFFFFFFFFULL;
-}
 static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 localPos, bool hasLocalPos) {
     std::vector<PlayerSnapshot> out;
     uintptr_t gameData = il2cpp::GetStaticFieldValue("", "GameData", "Instance");
@@ -167,83 +161,37 @@ void Tick() {
                        snap.gameState == amongus::off::enums::GameStates::Joined);
     }
 
-    // Detect game-state transitions (match exit / scene unload). During transitions
-    // IL2CPP objects can be destroyed while we read them on the render thread.
-    // Publish a safe empty snapshot and skip heavy reads for a short cooldown.
-    if (snap.gameState != g_lastGameState) {
-        g_lastGameState = snap.gameState;
-        g_stateChangeMs = now;
-        // On transition away from active gameplay, drop player data immediately.
-        if (!snap.inGame) {
-            GameSnapshot safe{};
-            safe.tick = snap.tick;
-            safe.attached = true;
-            safe.gameState = snap.gameState;
-            safe.inGame = false;
-            safe.mapName = "Nenhum";
-            GState().publish(safe);
-            return;
-        }
-    }
-    const bool inTransitionCooldown = (g_stateChangeMs != 0 && (now - g_stateChangeMs) < 1500);
-    if (inTransitionCooldown && !snap.inGame) {
-        snap.mapName = "Nenhum";
-        GState().publish(snap);
-        return;
-    }
-
-    // Only read ship/players while actually in a game (Started/Joined).
-    if (!snap.inGame) {
-        snap.mapName = "Nenhum";
-        GState().publish(snap);
-        return;
-    }
-
-    uintptr_t shipStatus = 0;
-    uintptr_t meetingHud = 0;
-    uintptr_t localPlayer = 0;
-    // Re-read core pointers defensively; bail if they look invalid.
-    shipStatus = il2cpp::GetStaticFieldValue("", "ShipStatus", "Instance");
+    uintptr_t shipStatus = il2cpp::GetStaticFieldValue("", "ShipStatus", "Instance");
     if (shipStatus) {
         snap.shipLoaded = true;
         mem::Read<int>(shipStatus + amongus::off::ShipStatus::Type, snap.mapType);
         snap.mapName = MapName(snap.mapType);
-        // Vents can be read safely (no game-method calls), but skip during fresh transition.
-        if (!inTransitionCooldown) readVents(snap, shipStatus);
+        readVents(snap, shipStatus);
     } else {
         snap.mapName = "Nenhum";
     }
 
-    meetingHud = il2cpp::GetStaticFieldValue("", "MeetingHud", "Instance");
+    uintptr_t meetingHud = il2cpp::GetStaticFieldValue("", "MeetingHud", "Instance");
     snap.inMeeting = (meetingHud != 0);
 
-    localPlayer = il2cpp::GetStaticFieldValue("", "PlayerControl", "LocalPlayer");
+    uintptr_t localPlayer = il2cpp::GetStaticFieldValue("", "PlayerControl", "LocalPlayer");
     snap.localPlayerPtr = localPlayer;
 
     Vec2 localPos{};
     bool hasLocalPos = false;
-    if (localPlayer && ptrLooksValid(localPlayer)) {
+    if (localPlayer) {
         localPos = sig::PlayerControl_GetTruePosition(reinterpret_cast<void*>(localPlayer));
         hasLocalPos = (std::isfinite(localPos.x) && std::isfinite(localPos.y) && (localPos.x != 0.f || localPos.y != 0.f));
     }
 
-    // During/just after scene transition some objects are being destroyed; skip player iteration.
-    if (!inTransitionCooldown) {
-        snap.players = readPlayers(localPlayer, localPos, hasLocalPos);
-        snap.playerCount = (int)snap.players.size();
-        g_lastGoodPlayerReadMs = now;
-    } else {
-        // keep UI stable but don't touch potentially-destroyed objects
-        snap.players.clear();
-        snap.playerCount = 0;
-    }
-
+    snap.players = readPlayers(localPlayer, localPos, hasLocalPos);
+    snap.playerCount = (int)snap.players.size();
     for (auto& p : snap.players) {
         if (p.isLocal) { snap.localPlayerName = p.name; snap.localPlayerId = p.playerId; break; }
     }
 
     // Host heuristico (best-effort): OwnerId do local vs ClientId do AmongUsClient.
-    if (localPlayer && amongUsClient && ptrLooksValid(localPlayer)) {
+    if (localPlayer && amongUsClient) {
         int ownerId = 0, clientId = 0;
         mem::Read<int>(localPlayer + amongus::off::InnerNetObject::OwnerId, ownerId);
         mem::Read<int>(amongUsClient + amongus::off::InnerNetClient::ClientId, clientId);
@@ -288,7 +236,9 @@ struct ResolvedTarget {
     PlayerSnapshot current{};
 };
 
-
+static bool ptrLooksValid(uintptr_t p) {
+    return p > 0x10000 && p < 0x7FFFFFFFFFFFULL;
+}
 
 static ResolvedTarget resolveTarget(const GameSnapshot& snap, const PlayerSnapshot& requested) {
     ResolvedTarget r{};
@@ -352,15 +302,6 @@ static bool ensureShip(const GameSnapshot& snap, const char* actionName, uintptr
 
 void ApplyLocalPatches(const GameSnapshot& snap) {
     if (!snap.localPlayerPtr) return;
-    // Never write to game memory during/near scene transitions or outside active gameplay.
-    if (!snap.inGame || snap.gameState != amongus::off::enums::GameStates::Started) return;
-    if (snap.inMeeting) {
-        // avoid fighting game state during meeting transitions
-        // (still allow harmless reads if needed in future)
-    }
-    // Extra guard: only patch if the local pointer is still the live one.
-    const uintptr_t liveLocal = il2cpp::GetStaticFieldValue("", "PlayerControl", "LocalPlayer");
-    if (!ptrLooksValid(liveLocal) || liveLocal != snap.localPlayerPtr) return;
 
     // Copy UI state under lock (no safe::Run while holding lock).
     UiState ui;
@@ -374,7 +315,7 @@ void ApplyLocalPatches(const GameSnapshot& snap) {
     // Velocidade (local)
     uintptr_t physics = 0;
     mem::ReadPtr(local + amongus::off::PlayerControl::MyPhysics, physics);
-    if (physics && ptrLooksValid(physics) && ui.speedEnabled) {
+    if (physics && ui.speedEnabled) {
         float sp = std::clamp(ui.speedValue, 0.1f, 20.f);
         mem::Write<float>(physics + amongus::off::PlayerPhysics::Speed, sp);
     }
