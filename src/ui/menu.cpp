@@ -521,16 +521,18 @@ static void DrawPlayersTab(const GameSnapshot& snap, UiState& ui) {
             ImGui::TableHeadersRow();
 
             for (int row = 0; row < (int)indices.size(); ++row) {
-                const auto& p = snap.players[indices[row]];
+                const int playerIndex = indices[row];
+                if (playerIndex < 0 || playerIndex >= (int)snap.players.size()) continue;
+                const auto& p = snap.players[playerIndex];
                 ImGui::TableNextRow();
 
                 ImGui::TableSetColumnIndex(0);
-                bool selected = (ui.selectedPlayerIndex == indices[row]);
+                bool selected = (ui.selectedPlayerIndex == playerIndex);
                 std::string label = p.name.empty() ? "???" : p.name;
                 if (p.isLocal) label += "  [voce]";
                 ImGuiSelectableFlags selFlags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
                 if (ImGui::Selectable((label + "##p" + std::to_string(row)).c_str(), selected, selFlags, ImVec2(0, 0))) {
-                    ui.selectedPlayerIndex = indices[row];
+                    ui.selectedPlayerIndex = playerIndex;
                 }
 
                 ImGui::TableSetColumnIndex(1);
@@ -583,6 +585,7 @@ static void DrawRadar(const GameSnapshot& snap, const UiState& ui) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImVec2 center(p.x + size * 0.5f, p.y + size * 0.5f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (!dl) { ImGui::Dummy(ImVec2(size, size)); return; }
     dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), IM_COL32(20, 26, 32, 200), 6.f);
     dl->AddRect(p, ImVec2(p.x + size, p.y + size), IM_COL32(70, 82, 100, 220), 6.f, 0, 1.2f);
     dl->AddLine(ImVec2(center.x, p.y), ImVec2(center.x, p.y + size), IM_COL32(60,70,85,120), 1.f);
@@ -594,19 +597,23 @@ static void DrawRadar(const GameSnapshot& snap, const UiState& ui) {
     for (const auto& pl : snap.players) { if (pl.isLocal && pl.hasWorldPos) { localPos = pl.worldPos; hasLocal = true; break; } }
     if (!hasLocal) { ImGui::Dummy(ImVec2(size, size)); ImGui::TextDisabled("Radar sem posicao do jogador local."); return; }
 
-    float scale = (size * 0.40f) / (10.0f / (ui.radarZoom < 0.2f ? 0.2f : ui.radarZoom));
+    const float zoom = (ui.radarZoom < 0.2f ? 0.2f : ui.radarZoom);
+    float scale = (size * 0.40f) / (10.0f / zoom);
     for (const auto& pl : snap.players) {
         if (!pl.hasWorldPos || pl.isLocal) continue;
         if (pl.isDead && !ui.radarBodies) continue;
+        if (!std::isfinite(pl.worldPos.x) || !std::isfinite(pl.worldPos.y)) continue;
         Vec2 d = pl.worldPos - localPos;
         float rx = center.x + d.x * scale;
         float ry = center.y - d.y * scale;
+        if (!std::isfinite(rx) || !std::isfinite(ry)) continue;
         if (rx < p.x+4 || rx > p.x+size-4 || ry < p.y+4 || ry > p.y+size-4) continue;
         ImU32 col = pl.isDead ? IM_COL32(170,170,170,220) : ImGui::ColorConvertFloat4ToU32(ImVec4(GetPlayerColor(pl.colorId).color.r, GetPlayerColor(pl.colorId).color.g, GetPlayerColor(pl.colorId).color.b, 1.f));
         if (ui.radarImpostors && pl.isImpostor && !pl.isDead) col = IM_COL32(229,57,53,255);
         dl->AddCircleFilled(ImVec2(rx, ry), (ui.radarImpostors && pl.isImpostor) ? 4.0f : 3.0f, col);
         if (ui.radarNames) {
-            dl->AddText(ImVec2(rx + 5.f, ry - 6.f), IM_COL32(230,230,230,220), pl.name.c_str());
+            const char* nm = pl.name.empty() ? "???" : pl.name.c_str();
+            dl->AddText(ImVec2(rx + 5.f, ry - 6.f), IM_COL32(230,230,230,220), nm);
         }
     }
 
@@ -760,9 +767,24 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
             mapIdx.push_back(i);
         }
     }
+    if (ui.rpcTargetPlayerIndex < 0) ui.rpcTargetPlayerIndex = 0;
     if (ui.rpcTargetPlayerIndex >= (int)names.size()) ui.rpcTargetPlayerIndex = 0;
-    const bool hasTarget = !names.empty();
-    const PlayerSnapshot* target = hasTarget ? &snap.players[mapIdx[ui.rpcTargetPlayerIndex]] : nullptr;
+    if (ui.rpcShapeshiftTargetIndex < 0) ui.rpcShapeshiftTargetIndex = 0;
+    if (ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
+    if (ui.rpcRoleToSet < 0) ui.rpcRoleToSet = 0;
+    if (ui.rpcRoleToSet > 10) ui.rpcRoleToSet = 0; // 11 entries in roleNames/roleValues
+    if (ui.sabotageSystemIndex < 0) ui.sabotageSystemIndex = 0;
+    if (ui.sabotageSystemIndex > 6) ui.sabotageSystemIndex = 0;
+    if (ui.doorTypeIndex < 0) ui.doorTypeIndex = 0;
+    if (ui.doorTypeIndex > 6) ui.doorTypeIndex = 0;
+
+    const bool hasTargetList = !names.empty() && ui.rpcTargetPlayerIndex >= 0 && ui.rpcTargetPlayerIndex < (int)mapIdx.size();
+    const PlayerSnapshot* target = nullptr;
+    if (hasTargetList) {
+        const int tidx = mapIdx[ui.rpcTargetPlayerIndex];
+        if (tidx >= 0 && tidx < (int)snap.players.size()) target = &snap.players[tidx];
+    }
+    const bool hasTargetSafe = (target != nullptr);
 
     // Seguranca: troca de alvo/master/confirmacao cancela confirmacoes armadas.
     static int s_lastRpcTargetIndex = -1;
@@ -789,7 +811,7 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
     const bool gameReady = snap.attached && snap.inGame && !snap.inMeeting;
     const bool localAlive = local && !local->isDead;
     const bool localImpostor = local && local->isImpostor;
-    const bool canKillNow = ui.rpcMasterEnabled && hasTarget && gameReady && localAlive && localImpostor && target && !target->isDead && !target->disconnected;
+    const bool canKillNow = ui.rpcMasterEnabled && hasTargetSafe && gameReady && localAlive && localImpostor && target && !target->isDead && !target->disconnected;
 
     if (ImGui::BeginChild("##acoes_left", ImVec2(ImGui::GetContentRegionAvail().x * 0.54f, 0), true)) {
         ImGui::Text("Acoes RPC / Host");
@@ -813,7 +835,7 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
         }
 
         SectionTitle("Alvo");
-        if (hasTarget) {
+        if (!names.empty()) {
             ImGui::SetNextItemWidth(260.f);
             ImGui::Combo("Jogador alvo", &ui.rpcTargetPlayerIndex, names.data(), (int)names.size());
             if (target) {
@@ -835,7 +857,7 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
             if (target) game::ActionMurderPlayer(*target);
         }
         ImGui::EndDisabled();
-        if (ui.rpcMasterEnabled && hasTarget && !canKillNow) {
+        if (ui.rpcMasterEnabled && hasTargetSafe && !canKillNow) {
             ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "Kill bloqueado: precisa estar em partida, fora da reuniao, vivo como impostor e com alvo vivo.");
         }
 
@@ -845,21 +867,23 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
         ImGui::SetNextItemWidth(220.f);
         ImGui::Combo("Role para aplicar", &ui.rpcRoleToSet, roleNames, IM_ARRAYSIZE(roleNames));
 
-        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTarget || !gameReady);
-        if (DangerousActionButton("Aplicar role no alvo", ui.rpcMasterEnabled && hasTarget && gameReady, ui.rpcArmSetRole, ui.rpcConfirmDanger)) {
+        ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTargetSafe || !gameReady);
+        if (DangerousActionButton("Aplicar role no alvo", ui.rpcMasterEnabled && hasTargetSafe && gameReady, ui.rpcArmSetRole, ui.rpcConfirmDanger)) {
             if (target) game::ActionSetRole(*target, roleValues[ui.rpcRoleToSet]);
         }
 
-        if (hasTarget) {
+        if (!names.empty()) {
+            if (ui.rpcShapeshiftTargetIndex < 0) ui.rpcShapeshiftTargetIndex = 0;
             if (ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
             ImGui::SetNextItemWidth(220.f);
             ImGui::Combo("Copiar aparencia de", &ui.rpcShapeshiftTargetIndex, names.data(), (int)names.size());
-            if (DangerousActionButton("Shapeshift", ui.rpcMasterEnabled && hasTarget && gameReady && localImpostor && localAlive, ui.rpcArmShapeshift, ui.rpcConfirmDanger)) {
-                game::ActionShapeshift(snap.players[mapIdx[ui.rpcShapeshiftTargetIndex]]);
+            if (DangerousActionButton("Shapeshift", ui.rpcMasterEnabled && hasTargetSafe && gameReady && localImpostor && localAlive, ui.rpcArmShapeshift, ui.rpcConfirmDanger)) {
+                const int ssIdx = (ui.rpcShapeshiftTargetIndex >= 0 && ui.rpcShapeshiftTargetIndex < (int)mapIdx.size()) ? mapIdx[ui.rpcShapeshiftTargetIndex] : -1;
+                if (ssIdx >= 0 && ssIdx < (int)snap.players.size()) game::ActionShapeshift(snap.players[ssIdx]);
             }
         }
 
-        if (DangerousActionButton("Proteger alvo (ProtectPlayer)", ui.rpcMasterEnabled && hasTarget && gameReady && localAlive, ui.rpcArmProtect, ui.rpcConfirmDanger)) {
+        if (DangerousActionButton("Proteger alvo (ProtectPlayer)", ui.rpcMasterEnabled && hasTargetSafe && gameReady && localAlive, ui.rpcArmProtect, ui.rpcConfirmDanger)) {
             if (target) game::ActionProtect(*target);
         }
         ImGui::EndDisabled();
@@ -989,12 +1013,16 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
         }
         std::vector<const char*> voteC;
         for (auto& s : voteLabels) voteC.push_back(s.c_str());
+        if (ui.voteTargetIndex < 0) ui.voteTargetIndex = 0;
         if (ui.voteTargetIndex >= (int)voteC.size()) ui.voteTargetIndex = 0;
         ImGui::SetNextItemWidth(220.f);
         ImGui::Combo("Voto", &ui.voteTargetIndex, voteC.data(), (int)voteC.size());
 
         ImGui::BeginDisabled(!ui.votingEnabled || !ui.rpcMasterEnabled);
-        if (ActionButton("Votar")) { game::ActionCastVote(voteIds[ui.voteTargetIndex]); }
+        if (ActionButton("Votar")) {
+            const int vi = (ui.voteTargetIndex >= 0 && ui.voteTargetIndex < (int)voteIds.size()) ? ui.voteTargetIndex : 0;
+            if (vi >= 0 && vi < (int)voteIds.size()) game::ActionCastVote(voteIds[vi]);
+        }
         ImGui::SameLine();
         if (ActionButton("Pular (skip)")) { game::ActionSkipVote(); }
 

@@ -31,6 +31,8 @@ static std::atomic<bool> g_imguiInit{false};
 static std::atomic<bool> g_shuttingDown{false};
 static std::atomic<bool> g_imguiBroken{false};
 static std::atomic<uint32_t> g_frameFaults{0};
+static std::atomic<int> g_lastRenderStage{0}; // 0=none 1=esp 2=header 3=tab
+static std::atomic<int> g_lastRenderTab{-1};
 
 HWND GetGameWindow() { return g_hwnd; }
 ID3D11Device* GetDevice() { return g_device; }
@@ -164,23 +166,32 @@ static HRESULT __stdcall PresentHook(IDXGISwapChain* swapChain, UINT syncInterva
         { std::lock_guard<std::mutex> lk(GState().uiMutex()); uiCopy = GState().ui(); }
         GameSnapshot snap = GState().read();
         UiState newUi = uiCopy;
+        int frameStage = 0;
+        int frameTab = uiCopy.activeTab;
 
         const bool frameOk = pumkim::safe::Run([&]() {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
 
+            frameStage = 1; // rendering
             newUi = ui::Render(snap, uiCopy);
+            frameStage = 2; // rendered
 
             ImGui::Render();
             g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            frameStage = 3; // presented
         });
 
         if (!frameOk) {
             const uint32_t n = g_frameFaults.fetch_add(1) + 1;
-            log::Error("Falha capturada no frame ImGui (#%u). Overlay desativado para manter o jogo vivo.", (unsigned)n);
+            log::Error("Falha capturada no frame ImGui (#%u, stage=%d, tab=%d). Overlay desativado para manter o jogo vivo.", (unsigned)n, frameStage, frameTab);
             g_imguiBroken.store(true);
+            // Try to recover ImGui context so the game can keep running cleanly.
+            pumkim::safe::Run([&]() {
+                ImGui::EndFrame();
+            });
         } else {
             // Write back UI, preserving fields mutated by WndProc/actions.
             std::lock_guard<std::mutex> lk(GState().uiMutex());
