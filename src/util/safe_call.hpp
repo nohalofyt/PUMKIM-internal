@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <csetjmp>
+#include <cstring>
 #include <windows.h>
 
 namespace pumkim::safe {
@@ -10,12 +11,13 @@ namespace pumkim::safe {
 // Uses VEH + setjmp/longjmp so a bad RVA / bad pointer does not kill the game
 // process. Works with both MinGW (no SEH) and MSVC builds.
 //
+// Nestable: an inner Run() becomes the active catch point; faults jump to the
+// innermost active Run(). Outer state is restored when the inner Run() returns.
+//
 // Rules:
 // - Only guard leaf operations that do NOT hold mutexes or own RAII resources.
 //   longjmp skips C++ destructors.
-// - The guarded lambda must not rely on register-cached locals being preserved
-//   after a fault except through volatile/heap/thread_local state. In practice on
-//   Windows x64 the stack memory is preserved; we also mark Run() noinline.
+// - Do not hold std::mutex / std::lock_guard inside a guarded region.
 
 struct GuardState {
     jmp_buf env{};
@@ -62,7 +64,8 @@ inline LONG CALLBACK VehHandler(PEXCEPTION_POINTERS info) {
 
     g.code = code;
     InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
-    // Jump back to Run(). Destructors inside the guarded lambda are skipped by design.
+    // Jump back to the innermost active Run(). Destructors inside the guarded
+    // lambda are skipped by design.
     longjmp(g.env, 1);
     // not reached
     return EXCEPTION_CONTINUE_SEARCH;
@@ -92,22 +95,33 @@ __attribute__((noinline))
 inline bool Run(Fn&& fn) noexcept {
     EnsureHandlerInstalled();
     GuardState& g = TlsGuard();
-    if (InterlockedCompareExchange(const_cast<volatile long*>(&g.active), 0, 0) != 0) {
-        // Nested guard: let the outer guard catch faults.
-        fn();
-        return g.code == 0;
-    }
+
+    // Save outer state so nested Run() calls are safe.
+    jmp_buf outerEnv;
+    std::memcpy(static_cast<void*>(&outerEnv), static_cast<const void*>(&g.env), sizeof(jmp_buf));
+    const long outerActive = g.active;
+    const unsigned long outerCode = g.code;
 
     g.code = 0;
     if (setjmp(g.env) == 0) {
         InterlockedExchange(const_cast<volatile long*>(&g.active), 1);
         fn();
         InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
-        return g.code == 0;
+        // Restore outer guard context.
+        std::memcpy(static_cast<void*>(&g.env), static_cast<const void*>(&outerEnv), sizeof(jmp_buf));
+        g.active = outerActive;
+        g.code = outerCode;
+        return true;
     }
 
-    // Returned via longjmp from VEH handler.
+    // Returned via longjmp from VEH handler (fault inside this Run's lambda).
     InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
+    const unsigned long faultCode = g.code;
+    // Restore outer guard context.
+    std::memcpy(static_cast<void*>(&g.env), static_cast<const void*>(&outerEnv), sizeof(jmp_buf));
+    g.active = outerActive;
+    g.code = outerCode;
+    (void)faultCode;
     return false;
 }
 

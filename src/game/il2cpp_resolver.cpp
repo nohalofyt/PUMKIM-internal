@@ -3,11 +3,15 @@
 #include "../util/logger.hpp"
 #include "../util/memory.hpp"
 #include "../util/safe_call.hpp"
+#include <mutex>
+#include <atomic>
 
 namespace pumkim::il2cpp {
 
 static Api g_api;
 static thread_local bool t_attached = false;
+static std::mutex g_initMutex;
+static std::atomic<bool> g_initTried{false};
 
 Api& Get() { return g_api; }
 
@@ -20,9 +24,16 @@ static T ResolveExport(HMODULE mod, const char* name) {
 bool Init() {
     if (g_api.ready) return true;
 
+    std::lock_guard<std::mutex> lk(g_initMutex);
+    if (g_api.ready) return true;
+    if (g_initTried.load() && !g_api.gameAssembly) return false;
+
+    g_initTried.store(true);
+
     g_api.gameAssembly = GetModuleHandleW(L"GameAssembly.dll");
     if (!g_api.gameAssembly) {
-        log::Error("GameAssembly.dll nao encontrada.");
+        static bool logged = false;
+        if (!logged) { log::Error("GameAssembly.dll nao encontrada."); logged = true; }
         return false;
     }
 
