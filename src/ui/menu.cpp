@@ -792,21 +792,12 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
     ImGui::EndChild();
 }
 
-void Render() {
-    GameSnapshot snap = GState().read();
-    UiState uiCopy;
-    {
-        std::lock_guard<std::mutex> lk(GState().uiMutex());
-        uiCopy = GState().ui();
-    }
-    UiState& ui = uiCopy;
-
+UiState Render(const GameSnapshot& snap, UiState ui) {
     // Draw ESP overlay (world) even when menu is closed.
     DrawEsp(snap, ui);
 
     if (!ui.menuOpen) {
-        // still persist potential UI state changes? none; just return.
-        return;
+        return ui;
     }
 
     ImGuiIO& io = ImGui::GetIO();
@@ -847,24 +838,8 @@ void Render() {
     ImGui::PopStyleVar();
 
     // Window X closes menu; INSERT toggle is handled in WndProcHook.
-    bool closeRequested = !open;
     ui.menuOpen = open;
-
-    // Write UI state back, but preserve fields updated concurrently by actions / WndProc.
-    {
-        std::lock_guard<std::mutex> lk(GState().uiMutex());
-        bool latestMenuOpen = GState().ui().menuOpen;
-        std::string lastAction = GState().ui().lastAction;
-        std::string lastStatus = GState().ui().lastActionStatus;
-        GState().ui() = ui;
-        // actions write directly to GState().ui() (same render thread, but keep freshest)
-        if (!lastAction.empty()) {
-            GState().ui().lastAction = lastAction;
-            GState().ui().lastActionStatus = lastStatus;
-        }
-        if (closeRequested) GState().ui().menuOpen = false;
-        else if (latestMenuOpen != uiCopy.menuOpen) GState().ui().menuOpen = latestMenuOpen; // preserve INSERT toggle
-    }
+    return ui;
 }
 
 } // namespace pumkim::ui

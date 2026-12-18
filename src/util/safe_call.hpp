@@ -1,21 +1,25 @@
 ﻿#pragma once
 #include <cstdint>
 #include <cstddef>
+#include <csetjmp>
 #include <windows.h>
 
 namespace pumkim::safe {
 
 // Crash guard for game-function calls and raw memory access.
-// Uses VEH + RtlCaptureContext so a bad RVA / bad pointer does not kill the game
+// Uses VEH + setjmp/longjmp so a bad RVA / bad pointer does not kill the game
 // process. Works with both MinGW (no SEH) and MSVC builds.
 //
-// Limitation: non-trivial C++ destructors inside the guarded lambda will NOT run
-// if a fault is caught (execution resumes by restoring CPU context). Only guard
-// leaf operations that do not hold locks or own RAII resources.
+// Rules:
+// - Only guard leaf operations that do NOT hold mutexes or own RAII resources.
+//   longjmp skips C++ destructors.
+// - The guarded lambda must not rely on register-cached locals being preserved
+//   after a fault except through volatile/heap/thread_local state. In practice on
+//   Windows x64 the stack memory is preserved; we also mark Run() noinline.
 
 struct GuardState {
-    alignas(16) CONTEXT ctx{};
-    volatile long active{0}; // 1 = inside guarded region
+    jmp_buf env{};
+    volatile long active{0};     // 1 = inside guarded region
     volatile unsigned long code{0};
 };
 
@@ -30,7 +34,7 @@ inline void*& VehHandleStorage() {
 }
 
 inline LONG CALLBACK VehHandler(PEXCEPTION_POINTERS info) {
-    if (!info || !info->ExceptionRecord || !info->ContextRecord) {
+    if (!info || !info->ExceptionRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const DWORD code = info->ExceptionRecord->ExceptionCode;
@@ -58,9 +62,10 @@ inline LONG CALLBACK VehHandler(PEXCEPTION_POINTERS info) {
 
     g.code = code;
     InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
-    // Resume execution at the point where RtlCaptureContext() returned inside Run().
-    *info->ContextRecord = g.ctx;
-    return EXCEPTION_CONTINUE_EXECUTION;
+    // Jump back to Run(). Destructors inside the guarded lambda are skipped by design.
+    longjmp(g.env, 1);
+    // not reached
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 inline void EnsureHandlerInstalled() {
@@ -92,21 +97,16 @@ inline bool Run(Fn&& fn) noexcept {
         fn();
         return g.code == 0;
     }
+
     g.code = 0;
-    g.ctx = {};
-    g.ctx.ContextFlags = CONTEXT_ALL;
-    InterlockedExchange(const_cast<volatile long*>(&g.active), 1);
-    RtlCaptureContext(&g.ctx);
-    // When restored after a fault we land here with g.code != 0 and g.active == 0.
-    if (g.code != 0) {
+    if (setjmp(g.env) == 0) {
+        InterlockedExchange(const_cast<volatile long*>(&g.active), 1);
+        fn();
         InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
-        return false;
+        return g.code == 0;
     }
-    fn();
-    if (g.code == 0) {
-        InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
-        return true;
-    }
+
+    // Returned via longjmp from VEH handler.
     InterlockedExchange(const_cast<volatile long*>(&g.active), 0);
     return false;
 }

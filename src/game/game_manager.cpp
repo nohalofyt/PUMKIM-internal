@@ -136,18 +136,23 @@ void Tick() {
     if (now - g_lastTickMs < 100) return; // ~10 Hz
     g_lastTickMs = now;
 
-    const bool ok = pumkim::safe::Run([&]() {
+    // Build snapshot in a local (no mutex held). Leaf operations are individually guarded.
+    GameSnapshot snap{};
+    bool ok = false;
+
+    ok = pumkim::safe::Run([&]() {
         // Ensure IL2CPP thread attachment on the render thread.
         if (!il2cpp::Get().ready) {
             il2cpp::Init();
         }
         if (!il2cpp::Get().ready) {
-            GameSnapshot s{}; s.tick = ++g_tick; GState().publish(s);
+            snap = GameSnapshot{};
+            snap.tick = ++g_tick;
             return;
         }
         il2cpp::AttachCurrentThread();
 
-        GameSnapshot snap{};
+        snap = GameSnapshot{};
         snap.tick = ++g_tick;
         snap.attached = true;
 
@@ -198,8 +203,6 @@ void Tick() {
 
         // Corpos no chao (best-effort).
         readDeadBodies(snap);
-
-        GState().publish(snap);
     });
 
     if (!ok) {
@@ -212,7 +215,11 @@ void Tick() {
             lastLog = now;
             log::Warn("Tick() recuperou de excecao (snapshot anterior preservado).");
         }
+        return;
     }
+
+    // Publish outside the safe::Run guard (publish locks a mutex; longjmp would skip unlock).
+    GState().publish(snap);
 }
 
 static void readDeadBodies(GameSnapshot& snap) {
@@ -229,11 +236,17 @@ static void setAction(const std::string& msg, const std::string& status) {
 }
 
 void ApplyLocalPatches(const GameSnapshot& snap) {
+    if (!snap.localPlayerPtr) return;
+
+    // Copy UI state under lock (no safe::Run while holding lock).
     UiState ui;
     { std::lock_guard<std::mutex> lk(GState().uiMutex()); ui = GState().ui(); }
-    if (!snap.localPlayerPtr) return;
-    uintptr_t local = snap.localPlayerPtr;
 
+    uintptr_t local = snap.localPlayerPtr;
+    float currentCd = -1.0f;
+    bool cdRead = false;
+
+    // Leaf memory writes are guarded individually by mem::Read/Write/safe::Run.
     const bool ok = pumkim::safe::Run([&]() {
         // Velocidade (local)
         uintptr_t physics = 0;
@@ -250,18 +263,23 @@ void ApplyLocalPatches(const GameSnapshot& snap) {
         }
 
         // Cooldown de kill (local, best-effort): escreve killTimer quando habilitado.
-        float currentCd = 0.f;
-        if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, currentCd)) {
+        float cd = 0.f;
+        if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
             if (ui.cooldownEnabled) {
                 float desired = std::clamp(ui.cooldownValue, 0.f, 120.f);
                 mem::Write<float>(local + amongus::off::PlayerControl::killTimer, desired);
-                currentCd = desired;
+                cd = desired;
             }
-            std::lock_guard<std::mutex> lk(GState().uiMutex());
-            GState().ui().currentCooldown = currentCd;
+            currentCd = cd;
+            cdRead = true;
         }
     });
     (void)ok;
+
+    if (cdRead) {
+        std::lock_guard<std::mutex> lk(GState().uiMutex());
+        GState().ui().currentCooldown = currentCd;
+    }
     // Visao/luz: FILL/best-effort - offsets de LightSource/PlayerControl visibility nao mapeados com seguranca no dump.
     // (UI expoe os valores; aplicacao real requer mapear componente de luz no runtime.)
 }

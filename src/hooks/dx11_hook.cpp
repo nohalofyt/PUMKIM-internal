@@ -42,6 +42,7 @@ static void CleanupRenderTarget() {
 
 static void CreateRenderTarget(IDXGISwapChain* swapChain) {
     CleanupRenderTarget();
+    if (!g_device || !swapChain) return;
     ID3D11Texture2D* backBuffer = nullptr;
     if (SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuffer)) && backBuffer) {
         g_device->CreateRenderTargetView(backBuffer, nullptr, &g_rtv);
@@ -53,8 +54,10 @@ static LRESULT CALLBACK WndProcHook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     if (g_imguiInit.load() && !g_imguiBroken.load()) {
         // toggle menu (INSERT)
         if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
-            std::lock_guard<std::mutex> lk(GState().uiMutex());
-            GState().ui().menuOpen = !GState().ui().menuOpen;
+            {
+                std::lock_guard<std::mutex> lk(GState().uiMutex());
+                GState().ui().menuOpen = !GState().ui().menuOpen;
+            }
             return 0;
         }
         // feed imgui when menu is open
@@ -74,12 +77,17 @@ static LRESULT CALLBACK WndProcHook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
 static void InitImGui(IDXGISwapChain* swapChain) {
     if (g_imguiInit.load()) return;
+    if (!swapChain) return;
 
     if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), (void**)&g_device)) || !g_device) {
         log::Error("SwapChain->GetDevice falhou.");
         return;
     }
     g_device->GetImmediateContext(&g_context);
+    if (!g_context) {
+        log::Error("GetImmediateContext retornou null.");
+        return;
+    }
 
     DXGI_SWAP_CHAIN_DESC sd{};
     swapChain->GetDesc(&sd);
@@ -87,6 +95,7 @@ static void InitImGui(IDXGISwapChain* swapChain) {
     if (!g_hwnd) { log::Error("OutputWindow nulo."); return; }
 
     CreateRenderTarget(swapChain);
+    if (!g_rtv) { log::Error("CreateRenderTarget falhou."); return; }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -132,7 +141,7 @@ static HRESULT __stdcall PresentHook(IDXGISwapChain* swapChain, UINT syncInterva
     if (g_shuttingDown.load()) return oPresent(swapChain, syncInterval, flags);
     if (!oPresent) return DXGI_ERROR_INVALID_CALL;
 
-    if (!g_imguiInit.load()) {
+    if (!g_imguiInit.load() && !g_imguiBroken.load()) {
         const bool initOk = pumkim::safe::Run([&]() { InitImGui(swapChain); });
         if (!initOk) {
             log::Error("InitImGui falhou com excecao capturada; overlay desativado.");
@@ -141,30 +150,57 @@ static HRESULT __stdcall PresentHook(IDXGISwapChain* swapChain, UINT syncInterva
     }
 
     // Game state tick: leaf calls are guarded individually (mem/sig/il2cpp).
-    // No big VEH guard here to avoid skipping mutex destructors.
-    if (g_imguiInit.load() && !g_imguiBroken.load()) {
-        game::Tick();
+    // No big VEH/longjmp guard here to avoid skipping C++ destructors.
+    game::Tick();
+    {
         GameSnapshot snap = GState().read();
         game::ApplyLocalPatches(snap);
     }
 
     // ImGui frame: guarded. If this faults, mark ImGui broken and stop rendering.
-    if (g_imguiInit.load() && !g_imguiBroken.load() && g_rtv) {
+    if (g_imguiInit.load() && !g_imguiBroken.load() && g_rtv && g_context) {
+        // Snapshot UI state outside the guard (no mutex/locks inside safe::Run).
+        UiState uiCopy;
+        { std::lock_guard<std::mutex> lk(GState().uiMutex()); uiCopy = GState().ui(); }
+        GameSnapshot snap = GState().read();
+        UiState newUi = uiCopy;
+
         const bool frameOk = pumkim::safe::Run([&]() {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
 
-            ui::Render();
+            newUi = ui::Render(snap, uiCopy);
 
             ImGui::Render();
             g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         });
+
         if (!frameOk) {
             const uint32_t n = g_frameFaults.fetch_add(1) + 1;
             log::Error("Falha capturada no frame ImGui (#%u). Overlay desativado para manter o jogo vivo.", (unsigned)n);
             g_imguiBroken.store(true);
+        } else {
+            // Write back UI, preserving fields mutated by WndProc/actions.
+            std::lock_guard<std::mutex> lk(GState().uiMutex());
+            UiState& live = GState().ui();
+            const bool menuToggledByWndProc = (live.menuOpen != uiCopy.menuOpen);
+            const std::string lastAction = live.lastAction;
+            const std::string lastStatus = live.lastActionStatus;
+            const bool menuOpenNow = live.menuOpen; // read after potential wndproc toggle
+
+            live = newUi;
+
+            // Preserve action status messages written by Action* during this render.
+            if (!lastAction.empty()) {
+                live.lastAction = lastAction;
+                live.lastActionStatus = lastStatus;
+            }
+            // Preserve INSERT toggle from WndProc that happened while we were rendering.
+            if (menuToggledByWndProc) {
+                live.menuOpen = menuOpenNow;
+            }
         }
     }
 
@@ -184,10 +220,15 @@ static HRESULT __stdcall ResizeBuffersHook(IDXGISwapChain* swapChain, UINT buffe
     return hr;
 }
 
-static bool CreateDeviceAndGetVTable(void** vtable, size_t count) {
+static bool CreateDeviceAndGetVTable(void** vtable, size_t /*count*/) {
     WNDCLASSEXW wc{ sizeof(WNDCLASSEXW), CS_CLASSDC, DefWindowProcW, 0,0, GetModuleHandleW(nullptr), nullptr,nullptr,nullptr,nullptr, L"PUMKIM_DX", nullptr };
     RegisterClassExW(&wc);
     HWND tmpWnd = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0,0,100,100, nullptr,nullptr,wc.hInstance,nullptr);
+    if (!tmpWnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        log::Error("CreateWindowW temp falhou.");
+        return false;
+    }
 
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 1;
