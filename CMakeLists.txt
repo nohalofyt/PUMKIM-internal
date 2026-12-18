@@ -10,6 +10,7 @@ if(MSVC)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
 include(FetchContent)
@@ -76,6 +77,8 @@ file(GLOB_RECURSE PUMKIM_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp
 )
+# Exclude loader sources from the DLL
+list(FILTER PUMKIM_SOURCES EXCLUDE REGEX ".*/src/loader/.*")
 
 add_library(PUMKIM_internal SHARED ${PUMKIM_SOURCES})
 
@@ -109,6 +112,19 @@ if(MSVC)
     # Avoid __declspec(dllexport) noise; we only need a DLL
     set_target_properties(PUMKIM_internal PROPERTIES OUTPUT_NAME "PUMKIM_internal")
 endif()
+
+# Loader (console .exe) - injeta PUMKIM_internal.dll no Among Us.exe
+add_executable(PUMKIM_loader
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/loader/main.cpp
+)
+target_compile_definitions(PUMKIM_loader PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+if(MSVC)
+    target_compile_options(PUMKIM_loader PRIVATE /EHsc)
+else()
+    # wmain entrypoint on MinGW
+    target_link_options(PUMKIM_loader PRIVATE -municode)
+endif()
+set_target_properties(PUMKIM_loader PROPERTIES OUTPUT_NAME "PUMKIM_loader")
 
 # Copy assets next to the built DLL
 add_custom_command(TARGET PUMKIM_internal POST_BUILD
