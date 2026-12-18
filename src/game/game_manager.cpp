@@ -136,89 +136,70 @@ void Tick() {
     if (now - g_lastTickMs < 100) return; // ~10 Hz
     g_lastTickMs = now;
 
-    // Build snapshot in a local (no mutex held). Leaf operations are individually guarded.
-    GameSnapshot snap{};
-    bool ok = false;
-
-    ok = pumkim::safe::Run([&]() {
-        // Ensure IL2CPP thread attachment on the render thread.
-        if (!il2cpp::Get().ready) {
-            il2cpp::Init();
-        }
-        if (!il2cpp::Get().ready) {
-            snap = GameSnapshot{};
-            snap.tick = ++g_tick;
-            return;
-        }
-        il2cpp::AttachCurrentThread();
-
-        snap = GameSnapshot{};
-        snap.tick = ++g_tick;
-        snap.attached = true;
-
-        uintptr_t amongUsClient = il2cpp::GetStaticFieldValue("", "AmongUsClient", "Instance");
-        if (amongUsClient) {
-            mem::Read<int>(amongUsClient + amongus::off::InnerNetClient::GameState, snap.gameState);
-            snap.inGame = (snap.gameState == amongus::off::enums::GameStates::Started ||
-                           snap.gameState == amongus::off::enums::GameStates::Joined);
-        }
-
-        uintptr_t shipStatus = il2cpp::GetStaticFieldValue("", "ShipStatus", "Instance");
-        if (shipStatus) {
-            snap.shipLoaded = true;
-            mem::Read<int>(shipStatus + amongus::off::ShipStatus::Type, snap.mapType);
-            snap.mapName = MapName(snap.mapType);
-            readVents(snap, shipStatus);
-        } else {
-            snap.mapName = "Nenhum";
-        }
-
-        uintptr_t meetingHud = il2cpp::GetStaticFieldValue("", "MeetingHud", "Instance");
-        snap.inMeeting = (meetingHud != 0);
-
-        uintptr_t localPlayer = il2cpp::GetStaticFieldValue("", "PlayerControl", "LocalPlayer");
-        snap.localPlayerPtr = localPlayer;
-
-        Vec2 localPos{};
-        bool hasLocalPos = false;
-        if (localPlayer) {
-            localPos = sig::PlayerControl_GetTruePosition(reinterpret_cast<void*>(localPlayer));
-            hasLocalPos = (std::isfinite(localPos.x) && std::isfinite(localPos.y) && (localPos.x != 0.f || localPos.y != 0.f));
-        }
-
-        snap.players = readPlayers(localPlayer, localPos, hasLocalPos);
-        snap.playerCount = (int)snap.players.size();
-        for (auto& p : snap.players) {
-            if (p.isLocal) { snap.localPlayerName = p.name; snap.localPlayerId = p.playerId; break; }
-        }
-
-        // Host heuristico (best-effort): OwnerId do local vs ClientId do AmongUsClient.
-        if (localPlayer && amongUsClient) {
-            int ownerId = 0, clientId = 0;
-            mem::Read<int>(localPlayer + amongus::off::InnerNetObject::OwnerId, ownerId);
-            mem::Read<int>(amongUsClient + amongus::off::InnerNetClient::ClientId, clientId);
-            if (ownerId != 0 && ownerId == clientId) snap.localIsHost = true;
-            if (ownerId == -2) snap.localIsHost = true; // host sentinel em alguns contextos
-        }
-
-        // Corpos no chao (best-effort).
-        readDeadBodies(snap);
-    });
-
-    if (!ok) {
-        // Keep last good snapshot but mark tick so UI doesn't look frozen.
-        GameSnapshot s = GState().read();
-        s.tick = ++g_tick;
-        GState().publish(s);
-        static DWORD lastLog = 0;
-        if (now - lastLog > 5000) {
-            lastLog = now;
-            log::Warn("Tick() recuperou de excecao (snapshot anterior preservado).");
-        }
+    // Leaf operations (mem::Read/Write, il2cpp calls, sig::Call) are individually guarded.
+    // Do NOT wrap the whole tick in safe::Run: that would longjmp over std::string/std::vector
+    // destructors and corrupt the heap.
+    if (!il2cpp::Get().ready) {
+        il2cpp::Init();
+    }
+    if (!il2cpp::Get().ready) {
+        GameSnapshot s{}; s.tick = ++g_tick; GState().publish(s);
         return;
     }
+    il2cpp::AttachCurrentThread();
 
-    // Publish outside the safe::Run guard (publish locks a mutex; longjmp would skip unlock).
+    GameSnapshot snap{};
+    snap.tick = ++g_tick;
+    snap.attached = true;
+
+    uintptr_t amongUsClient = il2cpp::GetStaticFieldValue("", "AmongUsClient", "Instance");
+    if (amongUsClient) {
+        mem::Read<int>(amongUsClient + amongus::off::InnerNetClient::GameState, snap.gameState);
+        snap.inGame = (snap.gameState == amongus::off::enums::GameStates::Started ||
+                       snap.gameState == amongus::off::enums::GameStates::Joined);
+    }
+
+    uintptr_t shipStatus = il2cpp::GetStaticFieldValue("", "ShipStatus", "Instance");
+    if (shipStatus) {
+        snap.shipLoaded = true;
+        mem::Read<int>(shipStatus + amongus::off::ShipStatus::Type, snap.mapType);
+        snap.mapName = MapName(snap.mapType);
+        readVents(snap, shipStatus);
+    } else {
+        snap.mapName = "Nenhum";
+    }
+
+    uintptr_t meetingHud = il2cpp::GetStaticFieldValue("", "MeetingHud", "Instance");
+    snap.inMeeting = (meetingHud != 0);
+
+    uintptr_t localPlayer = il2cpp::GetStaticFieldValue("", "PlayerControl", "LocalPlayer");
+    snap.localPlayerPtr = localPlayer;
+
+    Vec2 localPos{};
+    bool hasLocalPos = false;
+    if (localPlayer) {
+        localPos = sig::PlayerControl_GetTruePosition(reinterpret_cast<void*>(localPlayer));
+        hasLocalPos = (std::isfinite(localPos.x) && std::isfinite(localPos.y) && (localPos.x != 0.f || localPos.y != 0.f));
+    }
+
+    snap.players = readPlayers(localPlayer, localPos, hasLocalPos);
+    snap.playerCount = (int)snap.players.size();
+    for (auto& p : snap.players) {
+        if (p.isLocal) { snap.localPlayerName = p.name; snap.localPlayerId = p.playerId; break; }
+    }
+
+    // Host heuristico (best-effort): OwnerId do local vs ClientId do AmongUsClient.
+    if (localPlayer && amongUsClient) {
+        int ownerId = 0, clientId = 0;
+        mem::Read<int>(localPlayer + amongus::off::InnerNetObject::OwnerId, ownerId);
+        mem::Read<int>(amongUsClient + amongus::off::InnerNetClient::ClientId, clientId);
+        if (ownerId != 0 && ownerId == clientId) snap.localIsHost = true;
+        if (ownerId == -2) snap.localIsHost = true; // host sentinel em alguns contextos
+    }
+
+    // Corpos no chao (best-effort).
+    readDeadBodies(snap);
+
     GState().publish(snap);
 }
 
@@ -246,35 +227,32 @@ void ApplyLocalPatches(const GameSnapshot& snap) {
     float currentCd = -1.0f;
     bool cdRead = false;
 
-    // Leaf memory writes are guarded individually by mem::Read/Write/safe::Run.
-    const bool ok = pumkim::safe::Run([&]() {
-        // Velocidade (local)
-        uintptr_t physics = 0;
-        mem::ReadPtr(local + amongus::off::PlayerControl::MyPhysics, physics);
-        if (physics && ui.speedEnabled) {
-            float sp = std::clamp(ui.speedValue, 0.1f, 20.f);
-            mem::Write<float>(physics + amongus::off::PlayerPhysics::Speed, sp);
-        }
+    // Leaf memory writes are guarded individually by mem::Read/Write (safe::Run inside).
+    // Velocidade (local)
+    uintptr_t physics = 0;
+    mem::ReadPtr(local + amongus::off::PlayerControl::MyPhysics, physics);
+    if (physics && ui.speedEnabled) {
+        float sp = std::clamp(ui.speedValue, 0.1f, 20.f);
+        mem::Write<float>(physics + amongus::off::PlayerPhysics::Speed, sp);
+    }
 
-        // Noclip (best-effort): mantem moveable true. Colisao completa depende de componente Unity nao mapeado no dump.
-        if (ui.noclip) {
-            bool one = true;
-            mem::Write<bool>(local + amongus::off::PlayerControl::moveable, one);
-        }
+    // Noclip (best-effort): mantem moveable true. Colisao completa depende de componente Unity nao mapeado no dump.
+    if (ui.noclip) {
+        bool one = true;
+        mem::Write<bool>(local + amongus::off::PlayerControl::moveable, one);
+    }
 
-        // Cooldown de kill (local, best-effort): escreve killTimer quando habilitado.
-        float cd = 0.f;
-        if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
-            if (ui.cooldownEnabled) {
-                float desired = std::clamp(ui.cooldownValue, 0.f, 120.f);
-                mem::Write<float>(local + amongus::off::PlayerControl::killTimer, desired);
-                cd = desired;
-            }
-            currentCd = cd;
-            cdRead = true;
+    // Cooldown de kill (local, best-effort): escreve killTimer quando habilitado.
+    float cd = 0.f;
+    if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
+        if (ui.cooldownEnabled) {
+            float desired = std::clamp(ui.cooldownValue, 0.f, 120.f);
+            mem::Write<float>(local + amongus::off::PlayerControl::killTimer, desired);
+            cd = desired;
         }
-    });
-    (void)ok;
+        currentCd = cd;
+        cdRead = true;
+    }
 
     if (cdRead) {
         std::lock_guard<std::mutex> lk(GState().uiMutex());
