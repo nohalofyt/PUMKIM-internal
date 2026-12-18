@@ -1,0 +1,10 @@
+﻿build-mingw/
+_deps/
+**/CMakeFiles/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.log
+.vs/
+.vscode/
