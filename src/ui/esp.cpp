@@ -16,8 +16,12 @@ static float g_camW = 1920.f;
 static float g_camH = 1080.f;
 static Vec3 g_camPos{};
 static float g_orthoSize = 3.f;
+static unsigned int g_camRefreshTick = 0;
 
 static void refreshCamera() {
+    // Throttle: evita spam de chamadas de metodo Unity por RVA a cada frame.
+    const unsigned int tick = g_camRefreshTick++;
+    if (g_haveCamCache && (tick % 10) != 0) return;
     pumkim::safe::Run([&]() {
         void* cam = sig::CameraMain();
         if (!cam) { g_haveCamCache = false; return; }
@@ -50,15 +54,19 @@ bool WorldToScreen(const Vec3& world, ScreenPoint& out) {
     // Among Us is 2D with orthographic camera facing -Z (typical Unity 2D).
     // Convert world -> screen using camera world position + orthographic size.
     // screenY is inverted for ImGui.
+    if (!std::isfinite(world.x) || !std::isfinite(world.y)) { out = {}; return false; }
     if (!g_haveCamCache) refreshCamera();
+    if (!std::isfinite(g_camPos.x) || !std::isfinite(g_camPos.y) || !std::isfinite(g_orthoSize)) { out = {}; return false; }
 
-    float aspect = (g_camH > 0.f) ? (g_camW / g_camH) : 1.777f;
+    float aspect = (g_camH > 0.001f) ? (g_camW / g_camH) : 1.777f;
+    if (!std::isfinite(aspect) || aspect <= 0.001f) aspect = 1.777f;
     float halfH = g_orthoSize;
     float halfW = g_orthoSize * aspect;
-    if (halfW <= 0.001f || halfH <= 0.001f) return false;
+    if (!std::isfinite(halfW) || !std::isfinite(halfH) || halfW <= 0.001f || halfH <= 0.001f) { out = {}; return false; }
 
     float dx = world.x - g_camPos.x;
     float dy = world.y - g_camPos.y;
+    if (!std::isfinite(dx) || !std::isfinite(dy)) { out = {}; return false; }
 
     // visible bounds check (a bit generous)
     if (dx < -halfW * 2.0f || dx > halfW * 2.0f || dy < -halfH * 2.0f || dy > halfH * 2.0f) {
@@ -97,6 +105,7 @@ void DrawEsp(const GameSnapshot& snap, const UiState& ui) {
     refreshCamera();
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (!dl) return;
     ImVec2 disp = ImGui::GetIO().DisplaySize;
     if (disp.x > 100 && disp.y > 100) { g_camW = disp.x; g_camH = disp.y; }
 

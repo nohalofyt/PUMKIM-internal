@@ -5,12 +5,22 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
+if(WIN32)
+    enable_language(RC)
+endif()
+
 if(MSVC)
     add_compile_options(/W3 /MP /permissive- /utf-8 /Zc:__cplusplus)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+# Link runtime estaticamente no MinGW para o EXE/DLL rodarem sem libstdc++-6.dll,
+# libgcc_s_seh-1.dll e libwinpthread-1.dll no processo alvo.
+if(MINGW)
+    add_link_options(-static -static-libgcc -static-libstdc++)
 endif()
 
 include(FetchContent)
@@ -113,18 +123,40 @@ if(MSVC)
     set_target_properties(PUMKIM_internal PROPERTIES OUTPUT_NAME "PUMKIM_internal")
 endif()
 
+# Embed da DLL dentro do loader (single-EXE) via recurso Win32 (.rc)
+set(PUMKIM_DLL_RC "${CMAKE_CURRENT_BINARY_DIR}/generated/pumkim_dll.rc")
+add_custom_command(
+    OUTPUT "${PUMKIM_DLL_RC}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    COMMAND ${CMAKE_COMMAND}
+        -DINPUT_DLL=$<TARGET_FILE:PUMKIM_internal>
+        -DOUTPUT_FILE=${PUMKIM_DLL_RC}
+        -DLOGO_FILE=${CMAKE_CURRENT_SOURCE_DIR}/assets/icon_amongus.jpg
+        -DBG_FILE=${CMAKE_CURRENT_SOURCE_DIR}/assets/background_light.jpg
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/make_dll_rc.cmake"
+    DEPENDS PUMKIM_internal
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/make_dll_rc.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon_amongus.jpg"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/background_light.jpg"
+    COMMENT "Gerando resource RC da DLL"
+    VERBATIM
+)
+add_custom_target(PUMKIM_embed_dll DEPENDS "${PUMKIM_DLL_RC}")
+
 # Loader (console .exe) - injeta PUMKIM_internal.dll no Among Us.exe
 add_executable(PUMKIM_loader
     ${CMAKE_CURRENT_SOURCE_DIR}/src/loader/main.cpp
+    ${PUMKIM_DLL_RC}
 )
-target_compile_definitions(PUMKIM_loader PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+add_dependencies(PUMKIM_loader PUMKIM_embed_dll)
+target_compile_definitions(PUMKIM_loader PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE PUMKIM_HAVE_EMBEDDED_DLL=1 PUMKIM_EMBEDDED_DLL_RESOURCE_ID=101)
 if(MSVC)
     target_compile_options(PUMKIM_loader PRIVATE /EHsc)
 else()
     # wmain entrypoint on MinGW
     target_link_options(PUMKIM_loader PRIVATE -municode)
 endif()
-set_target_properties(PUMKIM_loader PROPERTIES OUTPUT_NAME "PUMKIM_loader")
+set_target_properties(PUMKIM_loader PROPERTIES OUTPUT_NAME "PUMKIM")
 
 # Copy assets next to the built DLL
 add_custom_command(TARGET PUMKIM_internal POST_BUILD

@@ -16,22 +16,101 @@ namespace pumkim::game {
 static uint64_t g_tick = 0;
 static DWORD g_lastTickMs = 0;
 
-static std::string safeName(uintptr_t netInfo) {
+struct CachedPlayerMeta {
+    std::string name = "???";
+    int colorId = -1;
+    uint64_t lastOkTick = 0;
+    uint64_t lastFailTick = 0;
+};
+
+static std::unordered_map<uintptr_t, CachedPlayerMeta> g_playerMetaCache;
+static int g_methodCallFailures = 0;
+static uint64_t g_methodCallsDisabledUntilTick = 0;
+
+static bool methodCallsTemporarilyDisabled(uint64_t tick) {
+    return tick < g_methodCallsDisabledUntilTick;
+}
+
+static void noteMethodCallFailure(uint64_t tick) {
+    g_methodCallFailures++;
+    if (g_methodCallFailures >= 3) {
+        g_methodCallsDisabledUntilTick = tick + 600; // ~60s
+        g_methodCallFailures = 0;
+    }
+}
+
+static void noteMethodCallSuccess() {
+    if (g_methodCallFailures > 0) g_methodCallFailures--;
+}
+
+static std::string safeName(uintptr_t netInfo, uint64_t tick) {
     if (!netInfo) return "???";
+    auto it = g_playerMetaCache.find(netInfo);
+    if (it != g_playerMetaCache.end()) {
+        const auto& c = it->second;
+        if (!c.name.empty() && c.name != "???" && (tick - c.lastOkTick) < 120) return c.name;
+        if ((tick - c.lastFailTick) < 120 && c.lastFailTick != 0) return c.name.empty() ? "???" : c.name;
+    }
+
+    if (methodCallsTemporarilyDisabled(tick)) {
+        auto& c = g_playerMetaCache[netInfo];
+        return c.name.empty() ? "???" : c.name;
+    }
+
     uintptr_t strPtr = sig::NetworkedPlayerInfo_GetPlayerName(reinterpret_cast<void*>(netInfo));
-    if (!strPtr) return "???";
+    if (!strPtr) {
+        auto& c = g_playerMetaCache[netInfo];
+        c.lastFailTick = tick;
+        noteMethodCallFailure(tick);
+        return c.name.empty() ? "???" : c.name;
+    }
     auto s = mem::ReadIl2CppStringSafe(strPtr, 48);
-    if (s.empty()) return "???";
+    if (s.empty()) {
+        auto& c = g_playerMetaCache[netInfo];
+        c.lastFailTick = tick;
+        noteMethodCallFailure(tick);
+        return c.name.empty() ? "???" : c.name;
+    }
+    auto& c = g_playerMetaCache[netInfo];
+    c.name = s;
+    c.lastOkTick = tick;
+    noteMethodCallSuccess();
     return s;
 }
 
-static int readColorId(uintptr_t netInfo) {
+static int readColorId(uintptr_t netInfo, uint64_t tick) {
     if (!netInfo) return -1;
+    auto it = g_playerMetaCache.find(netInfo);
+    if (it != g_playerMetaCache.end()) {
+        const auto& c = it->second;
+        if (c.colorId >= 0 && (tick - c.lastOkTick) < 120) return c.colorId;
+        if ((tick - c.lastFailTick) < 120 && c.lastFailTick != 0) return c.colorId;
+    }
+
+    if (methodCallsTemporarilyDisabled(tick)) {
+        auto& c = g_playerMetaCache[netInfo];
+        return c.colorId;
+    }
+
     uintptr_t outfit = reinterpret_cast<uintptr_t>(sig::NetworkedPlayerInfo_GetDefaultOutfit(reinterpret_cast<void*>(netInfo)));
-    if (!outfit) return -1;
+    if (!outfit) {
+        auto& c = g_playerMetaCache[netInfo];
+        c.lastFailTick = tick;
+        noteMethodCallFailure(tick);
+        return c.colorId;
+    }
     int color = -1;
     mem::Read<int>(outfit + amongus::off::PlayerOutfit::ColorId, color);
-    return color;
+    auto& c = g_playerMetaCache[netInfo];
+    if (color >= 0) {
+        c.colorId = color;
+        c.lastOkTick = tick;
+        noteMethodCallSuccess();
+    } else {
+        c.lastFailTick = tick;
+        noteMethodCallFailure(tick);
+    }
+    return c.colorId;
 }
 
 static void countTasks(uintptr_t netInfo, int& done, int& total) {
@@ -59,7 +138,7 @@ static void countTasks(uintptr_t netInfo, int& done, int& total) {
     }
 }
 
-static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 localPos, bool hasLocalPos) {
+static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 localPos, bool hasLocalPos, uint64_t tick) {
     std::vector<PlayerSnapshot> out;
     uintptr_t gameData = il2cpp::GetStaticFieldValue("", "GameData", "Instance");
     if (!gameData) return out;
@@ -70,6 +149,10 @@ static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 lo
     if (size < 0 || size > 32) return out;
     uintptr_t items = 0;
     if (!mem::ReadPtr(listPtr + 0x10, items) || !items) return out;
+    int arrLen = 0;
+    if (!mem::Read<int>(items + 0x18, arrLen)) return out;
+    if (arrLen < size) size = arrLen;
+    if (size < 0 || size > 32) return out;
 
     for (int i = 0; i < size; ++i) {
         uintptr_t infoPtr = 0;
@@ -77,7 +160,12 @@ static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 lo
 
         PlayerSnapshot ps{};
         ps.netInfoPtr = infoPtr;
-        mem::Read<int>(infoPtr + amongus::off::NetworkedPlayerInfo::PlayerId, ps.playerId);
+        uint8_t playerIdByte = 0xFF;
+        if (mem::Read<uint8_t>(infoPtr + amongus::off::NetworkedPlayerInfo::PlayerId, playerIdByte)) {
+            ps.playerId = static_cast<int>(playerIdByte);
+        } else {
+            ps.playerId = -1;
+        }
         mem::Read<int>(infoPtr + amongus::off::NetworkedPlayerInfo::ClientId, ps.clientId);
         mem::Read<uint16_t>(infoPtr + amongus::off::NetworkedPlayerInfo::RoleType, ps.roleType);
         mem::Read<bool>(infoPtr + amongus::off::NetworkedPlayerInfo::IsDead, ps.isDead);
@@ -85,8 +173,8 @@ static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 lo
         mem::ReadPtr(infoPtr + amongus::off::NetworkedPlayerInfo::Object, ps.objectPtr);
 
         ps.isImpostor = IsImpostorRole(ps.roleType);
-        ps.name = safeName(infoPtr);
-        ps.colorId = readColorId(infoPtr);
+        ps.name = safeName(infoPtr, tick);
+        ps.colorId = readColorId(infoPtr, tick);
         countTasks(infoPtr, ps.tasksCompleted, ps.tasksTotal);
 
         if (ps.objectPtr) {
@@ -94,8 +182,14 @@ static std::vector<PlayerSnapshot> readPlayers(uintptr_t localPlayerPtr, Vec2 lo
             mem::ReadPtr(ps.objectPtr + amongus::off::PlayerControl::NetTransform, ps.netTransformPtr);
             mem::Read<bool>(ps.objectPtr + amongus::off::PlayerControl::inVent, ps.inVent);
             mem::Read<bool>(ps.objectPtr + amongus::off::PlayerControl::onLadder, ps.onLadder);
-            ps.worldPos = sig::PlayerControl_GetTruePosition(reinterpret_cast<void*>(ps.objectPtr));
-            ps.hasWorldPos = (std::isfinite(ps.worldPos.x) && std::isfinite(ps.worldPos.y) && (ps.worldPos.x != 0.f || ps.worldPos.y != 0.f));
+            // Preferir leitura direta (sem chamada de metodo por RVA) para reduzir crash.
+            if (ps.netTransformPtr) {
+                Vec2 lp{};
+                if (mem::Read<Vec2>(ps.netTransformPtr + amongus::off::CustomNetworkTransform::lastPosition, lp)) {
+                    ps.worldPos = lp;
+                    ps.hasWorldPos = std::isfinite(lp.x) && std::isfinite(lp.y) && (lp.x != 0.f || lp.y != 0.f);
+                }
+            }
         }
 
         ps.isLocal = (ps.objectPtr != 0 && ps.objectPtr == localPlayerPtr);
@@ -116,6 +210,7 @@ static void readVents(GameSnapshot& snap, uintptr_t shipStatus) {
     int len = 0;
     if (!mem::Read<int>(ventsArr + 0x18, len)) return;
     if (len < 0 || len > 128) return;
+    // `len` aqui e o max_length do array IL2CPP (mesmo offset usado para clamp).
     for (int i = 0; i < len; ++i) {
         uintptr_t ventPtr = 0;
         if (!mem::ReadPtr(ventsArr + 0x20 + (uintptr_t)i * 8, ventPtr) || !ventPtr) continue;
@@ -141,10 +236,10 @@ void Tick() {
     // Leaf operations (mem::Read/Write, il2cpp calls, sig::Call) are individually guarded.
     // Do NOT wrap the whole tick in safe::Run: that would longjmp over std::string/std::vector
     // destructors and corrupt the heap.
-    if (!il2cpp::Get().ready) {
+    if (!il2cpp::Get().ready.load(std::memory_order_acquire)) {
         il2cpp::Init();
     }
-    if (!il2cpp::Get().ready) {
+    if (!il2cpp::Get().ready.load(std::memory_order_acquire)) {
         GameSnapshot s{}; s.tick = ++g_tick; GState().publish(s);
         return;
     }
@@ -180,11 +275,17 @@ void Tick() {
     Vec2 localPos{};
     bool hasLocalPos = false;
     if (localPlayer) {
-        localPos = sig::PlayerControl_GetTruePosition(reinterpret_cast<void*>(localPlayer));
-        hasLocalPos = (std::isfinite(localPos.x) && std::isfinite(localPos.y) && (localPos.x != 0.f || localPos.y != 0.f));
+        uintptr_t localNetTransform = 0;
+        if (mem::ReadPtr(localPlayer + amongus::off::PlayerControl::NetTransform, localNetTransform) && localNetTransform) {
+            Vec2 lp{};
+            if (mem::Read<Vec2>(localNetTransform + amongus::off::CustomNetworkTransform::lastPosition, lp)) {
+                localPos = lp;
+                hasLocalPos = std::isfinite(lp.x) && std::isfinite(lp.y) && (lp.x != 0.f || lp.y != 0.f);
+            }
+        }
     }
 
-    snap.players = readPlayers(localPlayer, localPos, hasLocalPos);
+    snap.players = readPlayers(localPlayer, localPos, hasLocalPos, snap.tick);
     snap.playerCount = (int)snap.players.size();
     for (auto& p : snap.players) {
         if (p.isLocal) { snap.localPlayerName = p.name; snap.localPlayerId = p.playerId; break; }
@@ -268,7 +369,7 @@ static const PlayerSnapshot* findLocal(const GameSnapshot& snap) {
 }
 
 static bool ensureInGame(const GameSnapshot& snap, const char* actionName) {
-    if (!snap.attached || !il2cpp::Get().ready) {
+    if (!snap.attached || !il2cpp::Get().ready.load(std::memory_order_acquire)) {
         setAction(std::string(actionName) + " bloqueada: jogo/IL2CPP nao anexado.", "erro");
         return false;
     }
@@ -302,10 +403,26 @@ static bool ensureShip(const GameSnapshot& snap, const char* actionName, uintptr
 
 void ApplyLocalPatches(const GameSnapshot& snap) {
     if (!snap.localPlayerPtr) return;
+    if (!snap.attached || !snap.inGame || snap.gameState != amongus::off::enums::GameStates::Started) return;
 
     // Copy UI state under lock (no safe::Run while holding lock).
     UiState ui;
     { std::lock_guard<std::mutex> lk(GState().uiMutex()); ui = GState().ui(); }
+
+    const bool needSpeed = ui.speedEnabled;
+    const bool needNoclip = ui.noclip;
+    const bool needCooldown = ui.cooldownEnabled;
+    if (!needSpeed && !needNoclip && !needCooldown) return;
+
+    // So aplica quando o snapshot atual confirma local vivo/valido.
+    const PlayerSnapshot* localSnap = nullptr;
+    for (const auto& p : snap.players) {
+        if (p.isLocal) { localSnap = &p; break; }
+    }
+    if (!localSnap) return;
+    if (localSnap->objectPtr != snap.localPlayerPtr) return;
+    if (localSnap->isDead || localSnap->disconnected) return;
+    if (!ptrLooksValid(snap.localPlayerPtr)) return;
 
     uintptr_t local = snap.localPlayerPtr;
     float currentCd = -1.0f;
@@ -313,29 +430,37 @@ void ApplyLocalPatches(const GameSnapshot& snap) {
 
     // Leaf memory writes are guarded individually by mem::Read/Write (safe::Run inside).
     // Velocidade (local)
-    uintptr_t physics = 0;
-    mem::ReadPtr(local + amongus::off::PlayerControl::MyPhysics, physics);
-    if (physics && ui.speedEnabled) {
-        float sp = std::clamp(ui.speedValue, 0.1f, 20.f);
-        mem::Write<float>(physics + amongus::off::PlayerPhysics::Speed, sp);
+    if (needSpeed) {
+        uintptr_t physics = 0;
+        if (mem::ReadPtr(local + amongus::off::PlayerControl::MyPhysics, physics) && ptrLooksValid(physics)) {
+            float sp = std::isfinite(ui.speedValue) ? ui.speedValue : 1.0f;
+            sp = std::clamp(sp, 0.1f, 20.f);
+            mem::Write<float>(physics + amongus::off::PlayerPhysics::Speed, sp);
+        }
     }
 
     // Noclip (best-effort): mantem moveable true. Colisao completa depende de componente Unity nao mapeado no dump.
-    if (ui.noclip) {
+    if (needNoclip) {
         bool one = true;
         mem::Write<bool>(local + amongus::off::PlayerControl::moveable, one);
     }
 
     // Cooldown de kill (local, best-effort): escreve killTimer quando habilitado.
-    float cd = 0.f;
-    if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
-        if (ui.cooldownEnabled) {
-            float desired = std::clamp(ui.cooldownValue, 0.f, 120.f);
+    if (needCooldown) {
+        float cd = 0.f;
+        if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
+            float desired = std::isfinite(ui.cooldownValue) ? ui.cooldownValue : 0.f;
+            desired = std::clamp(desired, 0.f, 120.f);
             mem::Write<float>(local + amongus::off::PlayerControl::killTimer, desired);
-            cd = desired;
+            currentCd = desired;
+            cdRead = true;
         }
-        currentCd = cd;
-        cdRead = true;
+    } else {
+        float cd = 0.f;
+        if (mem::Read<float>(local + amongus::off::PlayerControl::killTimer, cd)) {
+            currentCd = std::isfinite(cd) ? cd : -1.0f;
+            cdRead = std::isfinite(currentCd);
+        }
     }
 
     if (cdRead) {
@@ -348,6 +473,7 @@ void ApplyLocalPatches(const GameSnapshot& snap) {
 
 void ActionTeleportTo(const Vec2& pos) {
     if (!rateLimit("tp_pos", 250)) { setAction("Teleporte ignorado: aguarde um instante.", "info"); return; }
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y)) { setAction("Teleporte bloqueado: coordenadas invalidas.", "erro"); return; }
     auto snap = GState().read();
     if (!ensureInGame(snap, "Teleporte")) return;
     if (!ensureNotInMeeting(snap, "Teleporte")) return;
@@ -493,6 +619,10 @@ void ActionCompleteTask() {
     if (!rateLimit("task", 600)) { setAction("CompleteTask ignorado: aguarde um instante.", "info"); return; }
     auto snap = GState().read();
     if (!ensureInGame(snap, "Completar task")) return;
+    if (snap.gameState != amongus::off::enums::GameStates::Started) {
+        setAction("Completar task bloqueado: partida nao esta em andamento.", "erro");
+        return;
+    }
     if (!ensureNotInMeeting(snap, "Completar task")) return;
     const PlayerSnapshot* local = findLocal(snap);
     if (!local || !ptrLooksValid(local->objectPtr)) { setAction("Completar task falhou: local invalido.", "erro"); return; }
@@ -532,6 +662,14 @@ void ActionSetRole(const PlayerSnapshot& target, uint16_t role) {
     if (!rateLimit("setrole", 900)) { setAction("SetRole ignorado: aguarde um instante.", "info"); return; }
     auto snap = GState().read();
     if (!ensureInGame(snap, "SetRole")) return;
+    if (snap.gameState != amongus::off::enums::GameStates::Started) {
+        setAction("SetRole bloqueado: partida nao esta em andamento.", "erro");
+        return;
+    }
+    if (snap.inMeeting) {
+        setAction("SetRole bloqueado: acao indisponivel durante reuniao.", "erro");
+        return;
+    }
     const ResolvedTarget rt = resolveTarget(snap, target);
     if (!rt.found || !ptrLooksValid(rt.current.objectPtr)) { setAction("SetRole bloqueado: alvo invalido/nao encontrado.", "erro"); return; }
     if (rt.current.disconnected) { setAction("SetRole bloqueado: alvo desconectado.", "erro"); return; }
@@ -618,7 +756,8 @@ void ActionCloseDoors(uint8_t systemType) {
     if (!ensureInGame(snap, "Fechar portas")) return;
     if (!ensureNotInMeeting(snap, "Fechar portas")) return;
     const PlayerSnapshot* local = findLocal(snap);
-    if (local && !local->isImpostor) { setAction("Fechar portas bloqueado: seu jogador nao e impostor.", "erro"); return; }
+    if (!local || !ptrLooksValid(local->objectPtr)) { setAction("Fechar portas bloqueado: jogador local indisponivel.", "erro"); return; }
+    if (!local->isImpostor) { setAction("Fechar portas bloqueado: seu jogador nao e impostor.", "erro"); return; }
     uintptr_t ship = 0;
     if (!ensureShip(snap, "Fechar portas", ship)) return;
     bool ok = pumkim::safe::Run([&]() {
@@ -633,7 +772,8 @@ void ActionSabotage(uint8_t systemType, uint8_t amount) {
     if (!ensureInGame(snap, "Sabotagem")) return;
     if (!ensureNotInMeeting(snap, "Sabotagem")) return;
     const PlayerSnapshot* local = findLocal(snap);
-    if (local && !local->isImpostor) { setAction("Sabotagem bloqueada: seu jogador nao e impostor.", "erro"); return; }
+    if (!local || !ptrLooksValid(local->objectPtr)) { setAction("Sabotagem bloqueada: jogador local indisponivel.", "erro"); return; }
+    if (!local->isImpostor) { setAction("Sabotagem bloqueada: seu jogador nao e impostor.", "erro"); return; }
     uintptr_t ship = 0;
     if (!ensureShip(snap, "Sabotagem", ship)) return;
     bool ok = pumkim::safe::Run([&]() {
@@ -646,6 +786,10 @@ void ActionRepair(uint8_t systemType) {
     if (!rateLimit("repair", 1000)) { setAction("Repair ignorado: aguarde um instante.", "info"); return; }
     auto snap = GState().read();
     if (!ensureInGame(snap, "Repair")) return;
+    if (snap.gameState != amongus::off::enums::GameStates::Started) {
+        setAction("Repair bloqueado: partida nao esta em andamento.", "erro");
+        return;
+    }
     uintptr_t ship = 0;
     if (!ensureShip(snap, "Repair", ship)) return;
     bool ok = pumkim::safe::Run([&]() {

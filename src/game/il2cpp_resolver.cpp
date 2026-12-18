@@ -22,10 +22,10 @@ static T ResolveExport(HMODULE mod, const char* name) {
 }
 
 bool Init() {
-    if (g_api.ready) return true;
+    if (g_api.ready.load(std::memory_order_acquire)) return true;
 
     std::lock_guard<std::mutex> lk(g_initMutex);
-    if (g_api.ready) return true;
+    if (g_api.ready.load(std::memory_order_acquire)) return true;
     if (g_initTried.load() && !g_api.gameAssembly) return false;
 
     g_initTried.store(true);
@@ -55,7 +55,9 @@ bool Init() {
         return false;
     }
 
-    g_api.domain = g_api.domain_get();
+    g_api.domain = pumkim::safe::Run([&]() -> Il2CppDomain* {
+        return g_api.domain_get();
+    }, static_cast<Il2CppDomain*>(nullptr));
     if (!g_api.domain) {
         log::Error("il2cpp_domain_get retornou null.");
         return false;
@@ -65,19 +67,24 @@ bool Init() {
 
     // Assembly-CSharp image
     if (g_api.domain_assembly_open && g_api.assembly_get_image) {
-        Il2CppAssembly* ass = g_api.domain_assembly_open(g_api.domain, "Assembly-CSharp");
+        Il2CppAssembly* ass = pumkim::safe::Run([&]() -> Il2CppAssembly* {
+            return g_api.domain_assembly_open(g_api.domain, "Assembly-CSharp");
+        }, static_cast<Il2CppAssembly*>(nullptr));
         if (ass) {
-            g_api.assemblyCSharpImage = g_api.assembly_get_image(ass);
+            g_api.assemblyCSharpImage = pumkim::safe::Run([&]() -> Il2CppImage* {
+                return g_api.assembly_get_image(ass);
+            }, static_cast<Il2CppImage*>(nullptr));
         }
     }
 
-    g_api.ready = g_api.assemblyCSharpImage != nullptr;
-    if (!g_api.ready) {
+    const bool ok = (g_api.assemblyCSharpImage != nullptr);
+    g_api.ready.store(ok, std::memory_order_release);
+    if (!ok) {
         log::Error("Nao foi possivel obter image Assembly-CSharp.");
     } else {
         log::Info("IL2CPP pronto. GameAssembly=0x%p", g_api.gameAssembly);
     }
-    return g_api.ready;
+    return ok;
 }
 
 bool AttachCurrentThread() {
@@ -91,7 +98,7 @@ bool AttachCurrentThread() {
 }
 
 Il2CppClass* FindClass(const char* namespaze, const char* name) {
-    if (!g_api.ready || !g_api.class_from_name || !g_api.assemblyCSharpImage) return nullptr;
+    if (!g_api.ready.load(std::memory_order_acquire) || !g_api.class_from_name || !g_api.assemblyCSharpImage) return nullptr;
     AttachCurrentThread();
     return pumkim::safe::Run([&]() -> Il2CppClass* {
         return g_api.class_from_name(g_api.assemblyCSharpImage, namespaze, name);
@@ -99,7 +106,7 @@ Il2CppClass* FindClass(const char* namespaze, const char* name) {
 }
 
 uintptr_t GetStaticFieldValue(Il2CppClass* klass, const char* fieldName) {
-    if (!g_api.ready || !klass || !g_api.class_get_field_from_name || !g_api.field_static_get_value) return 0;
+    if (!g_api.ready.load(std::memory_order_acquire) || !klass || !g_api.class_get_field_from_name || !g_api.field_static_get_value) return 0;
     AttachCurrentThread();
     return pumkim::safe::Run([&]() -> uintptr_t {
         if (g_api.runtime_class_init) g_api.runtime_class_init(klass);

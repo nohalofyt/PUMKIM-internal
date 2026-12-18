@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <cstdint>
 #include <string>
+#include <atomic>
 #include <Windows.h>
 
 namespace pumkim::il2cpp {
@@ -45,7 +46,7 @@ struct Api {
     HMODULE gameAssembly{nullptr};
     Il2CppDomain* domain{nullptr};
     Il2CppImage* assemblyCSharpImage{nullptr}; // Assembly-CSharp
-    bool ready{false};
+    std::atomic<bool> ready{false};
 };
 
 Api& Get();

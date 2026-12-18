@@ -35,26 +35,42 @@ static std::string WideToUtf8(const std::wstring& w) {
     return s;
 }
 
-static std::wstring GetModuleDir() {
-    HMODULE hm = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCWSTR)&LoadTextures, &hm);
+static std::wstring GetModuleDir(HMODULE hm) {
+    if (!hm) return {};
     wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(hm, path, MAX_PATH);
+    const DWORD n = GetModuleFileNameW(hm, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
     std::wstring p(path);
     auto pos = p.find_last_of(L"\\/");
     if (pos != std::wstring::npos) p = p.substr(0, pos);
     return p;
 }
 
+static std::wstring GetThisDllDir() {
+    HMODULE hm = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)&LoadTextures, &hm);
+    return GetModuleDir(hm);
+}
+
+static std::wstring GetProcessExeDir() {
+    return GetModuleDir(GetModuleHandleW(nullptr));
+}
+
 static bool LoadTextureFromFile(ID3D11Device* device, const char* filename, ID3D11ShaderResourceView** outSrv, int* outW, int* outH) {
-    int w=0,h=0,comp=0;
+    if (!filename || !*filename || !device || !outSrv || !outW || !outH) return false;
+    int w = 0, h = 0, comp = 0;
     unsigned char* data = stbi_load(filename, &w, &h, &comp, 4);
-    if (!data) return false;
+    if (!data || w <= 0 || h <= 0) {
+        if (data) stbi_image_free(data);
+        return false;
+    }
 
     D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = w; desc.Height = h;
-    desc.MipLevels = 1; desc.ArraySize = 1;
+    desc.Width = static_cast<UINT>(w);
+    desc.Height = static_cast<UINT>(h);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -62,7 +78,7 @@ static bool LoadTextureFromFile(ID3D11Device* device, const char* filename, ID3D
 
     D3D11_SUBRESOURCE_DATA sub{};
     sub.pSysMem = data;
-    sub.SysMemPitch = w * 4;
+    sub.SysMemPitch = static_cast<UINT>(w * 4);
 
     ID3D11Texture2D* tex = nullptr;
     HRESULT hr = device->CreateTexture2D(&desc, &sub, &tex);
@@ -75,8 +91,9 @@ static bool LoadTextureFromFile(ID3D11Device* device, const char* filename, ID3D
     srvDesc.Texture2D.MipLevels = 1;
     hr = device->CreateShaderResourceView(tex, &srvDesc, outSrv);
     tex->Release();
-    if (FAILED(hr)) return false;
-    *outW = w; *outH = h;
+    if (FAILED(hr) || !*outSrv) return false;
+    *outW = w;
+    *outH = h;
     return true;
 }
 
@@ -84,15 +101,28 @@ void LoadTextures(ID3D11Device* device) {
     if (g_texturesTried || !device) return;
     g_texturesTried = true;
 
-    std::wstring dir = GetModuleDir();
-    std::string base = WideToUtf8(dir);
-    std::string logoPath = base + "\\assets\\icon_amongus.jpg";
-    std::string bgPath = base + "\\assets\\background_light.jpg";
+    std::vector<std::wstring> bases;
+    bases.push_back(GetThisDllDir());
+    bases.push_back(GetProcessExeDir());
 
-    bool okLogo = LoadTextureFromFile(device, logoPath.c_str(), &g_logoTex, &g_logoW, &g_logoH);
-    bool okBg = LoadTextureFromFile(device, bgPath.c_str(), &g_bgTex, &g_bgW, &g_bgH);
-    if (!okLogo) log::Warn("Nao carregou logo: %s", logoPath.c_str());
-    if (!okBg) log::Warn("Nao carregou fundo: %s", bgPath.c_str());
+    bool okLogo = false;
+    bool okBg = false;
+    for (const auto& b : bases) {
+        if (b.empty()) continue;
+        const std::string base = WideToUtf8(b);
+        if (!okLogo) {
+            const std::string logoPath = base + "\\assets\\icon_amongus.jpg";
+            okLogo = LoadTextureFromFile(device, logoPath.c_str(), &g_logoTex, &g_logoW, &g_logoH);
+        }
+        if (!okBg) {
+            const std::string bgPath = base + "\\assets\\background_light.jpg";
+            okBg = LoadTextureFromFile(device, bgPath.c_str(), &g_bgTex, &g_bgW, &g_bgH);
+        }
+        if (okLogo && okBg) break;
+    }
+
+    if (!okLogo) log::Warn("Nao carregou logo (assets/icon_amongus.jpg).");
+    if (!okBg) log::Warn("Nao carregou fundo (assets/background_light.jpg).");
     g_texturesLoaded = okLogo || okBg;
     log::Info("Texturas carregadas: logo=%d bg=%d", (int)okLogo, (int)okBg);
 }
@@ -325,7 +355,12 @@ static std::vector<int> FilteredIndices(const GameSnapshot& snap, const UiState&
             case 0: if (pa.isImpostor != pb.isImpostor) return pa.isImpostor > pb.isImpostor;
                     if (pa.isDead != pb.isDead) return pa.isDead < pb.isDead; return pa.name < pb.name;
             case 1: return pa.name < pb.name;
-            case 2: return pa.distanceToLocal < pb.distanceToLocal;
+            case 2: {
+                const float da = std::isfinite(pa.distanceToLocal) ? pa.distanceToLocal : 1e9f;
+                const float db = std::isfinite(pb.distanceToLocal) ? pb.distanceToLocal : 1e9f;
+                if (da != db) return da < db;
+                return pa.name < pb.name;
+            }
             case 3: if (pa.isDead != pb.isDead) return pa.isDead < pb.isDead; return pa.name < pb.name;
             case 4: if (pa.isDead != pb.isDead) return pa.isDead > pb.isDead; return pa.name < pb.name;
             default: return a < b;
@@ -487,6 +522,7 @@ static void DrawPlayersTab(const GameSnapshot& snap, UiState& ui) {
 
         const char* sortItems[] = { "Impostores primeiro", "Nome A-Z", "Distancia", "Vivos primeiro", "Mortos primeiro" };
         ImGui::SetNextItemWidth(180.f);
+        if (ui.sortMode < 0 || ui.sortMode > 4) ui.sortMode = 0;
         ImGui::Combo("Ordenar", &ui.sortMode, sortItems, IM_ARRAYSIZE(sortItems));
 
         ImGui::SameLine();
@@ -503,10 +539,7 @@ static void DrawPlayersTab(const GameSnapshot& snap, UiState& ui) {
         auto indices = FilteredIndices(snap, ui);
         if (indices.empty()) {
             ImGui::TextDisabled("Nenhum jogador encontrado.");
-            ImGui::EndChild();
-            return;
-        }
-
+        } else {
         if (ui.selectedPlayerIndex >= (int)snap.players.size()) ui.selectedPlayerIndex = -1;
 
         ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
@@ -563,8 +596,9 @@ static void DrawPlayersTab(const GameSnapshot& snap, UiState& ui) {
             }
             ImGui::EndTable();
         }
-        ImGui::EndChild();
+        }
     }
+    ImGui::EndChild();
 }
 
 static void DrawImpostoresTab(const GameSnapshot& snap, UiState& ui) {
@@ -732,11 +766,13 @@ static void DrawMovimentoTab(const GameSnapshot& snap, UiState& ui) {
             std::vector<int> mapIdx;
             for (int i = 0; i < (int)snap.players.size(); ++i) { if (!snap.players[i].isLocal) { names.push_back(snap.players[i].name.c_str()); mapIdx.push_back(i); } }
             if (!names.empty()) {
-                if (tpTarget >= (int)names.size()) tpTarget = 0;
+                if (tpTarget < 0 || tpTarget >= (int)names.size()) tpTarget = 0;
                 ImGui::SetNextItemWidth(200.f);
                 ImGui::Combo("Alvo##tp", &tpTarget, names.data(), (int)names.size());
                 if (ActionButton("Teleportar para jogador")) {
-                    game::ActionTeleportToPlayer(snap.players[mapIdx[tpTarget]]);
+                    if (tpTarget >= 0 && tpTarget < (int)mapIdx.size()) {
+                        game::ActionTeleportToPlayer(snap.players[mapIdx[tpTarget]]);
+                    }
                 }
             } else {
                 ImGui::TextDisabled("Sem outros jogadores.");
@@ -760,9 +796,15 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
             mapIdx.push_back(i);
         }
     }
-    if (ui.rpcTargetPlayerIndex >= (int)names.size()) ui.rpcTargetPlayerIndex = 0;
+    if (names.empty()) {
+        ui.rpcTargetPlayerIndex = 0;
+    } else if (ui.rpcTargetPlayerIndex < 0 || ui.rpcTargetPlayerIndex >= (int)names.size()) {
+        ui.rpcTargetPlayerIndex = 0;
+    }
     const bool hasTarget = !names.empty();
-    const PlayerSnapshot* target = hasTarget ? &snap.players[mapIdx[ui.rpcTargetPlayerIndex]] : nullptr;
+    const PlayerSnapshot* target = (hasTarget && ui.rpcTargetPlayerIndex >= 0 && ui.rpcTargetPlayerIndex < (int)mapIdx.size())
+        ? &snap.players[mapIdx[ui.rpcTargetPlayerIndex]]
+        : nullptr;
 
     // Seguranca: troca de alvo/master/confirmacao cancela confirmacoes armadas.
     static int s_lastRpcTargetIndex = -1;
@@ -842,20 +884,26 @@ static void DrawAcoesTab(const GameSnapshot& snap, UiState& ui) {
         SectionTitle("Role e habilidade", "(perigosas)");
         const char* roleNames[] = { "Tripulante (0)", "Impostor (1)", "Cientista (2)", "Engenheiro (3)", "Anjo Guardiao (4)", "Metamorfo (5)", "Fantasma Impostor (7)", "Noisemaker (8)", "Tracker (10)", "Detetive (12)", "Viper (18)" };
         const uint16_t roleValues[] = { 0,1,2,3,4,5,7,8,10,12,18 };
+        const int roleCount = (int)IM_ARRAYSIZE(roleNames);
+        if (ui.rpcRoleToSet < 0 || ui.rpcRoleToSet >= roleCount) ui.rpcRoleToSet = 0;
         ImGui::SetNextItemWidth(220.f);
         ImGui::Combo("Role para aplicar", &ui.rpcRoleToSet, roleNames, IM_ARRAYSIZE(roleNames));
 
         ImGui::BeginDisabled(!ui.rpcMasterEnabled || !hasTarget || !gameReady);
         if (DangerousActionButton("Aplicar role no alvo", ui.rpcMasterEnabled && hasTarget && gameReady, ui.rpcArmSetRole, ui.rpcConfirmDanger)) {
-            if (target) game::ActionSetRole(*target, roleValues[ui.rpcRoleToSet]);
+            if (target && ui.rpcRoleToSet >= 0 && ui.rpcRoleToSet < (int)(sizeof(roleValues) / sizeof(roleValues[0]))) {
+                game::ActionSetRole(*target, roleValues[ui.rpcRoleToSet]);
+            }
         }
 
         if (hasTarget) {
-            if (ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
+            if (ui.rpcShapeshiftTargetIndex < 0 || ui.rpcShapeshiftTargetIndex >= (int)names.size()) ui.rpcShapeshiftTargetIndex = 0;
             ImGui::SetNextItemWidth(220.f);
             ImGui::Combo("Copiar aparencia de", &ui.rpcShapeshiftTargetIndex, names.data(), (int)names.size());
             if (DangerousActionButton("Shapeshift", ui.rpcMasterEnabled && hasTarget && gameReady && localImpostor && localAlive, ui.rpcArmShapeshift, ui.rpcConfirmDanger)) {
-                game::ActionShapeshift(snap.players[mapIdx[ui.rpcShapeshiftTargetIndex]]);
+                if (ui.rpcShapeshiftTargetIndex >= 0 && ui.rpcShapeshiftTargetIndex < (int)mapIdx.size()) {
+                    game::ActionShapeshift(snap.players[mapIdx[ui.rpcShapeshiftTargetIndex]]);
+                }
             }
         }
 
@@ -949,14 +997,20 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
         ImGui::Spacing();
 
         Toggle("Ativar sabotagem", &ui.sabotageEnabled);
-        const char* systems[] = { "Reator", "Oxigenio", "Luzes", "Comunicacoes", "Laboratorio", "Eletrica", "Heli (sabotagem)" };
-        const uint8_t systemIds[] = { 3, 8, 7, 14, 3, 7, 58 }; // best-effort mapping
+        const char* systems[] = { "Reator", "Oxigenio (O2)", "Eletrica/Luzes", "Comunicacoes", "Laboratorio", "Heli (sabotagem)", "Mushroom Mixup" };
+        const uint8_t systemIds[] = { 3, 8, 7, 14, 21, 58, 57 }; // IDs de SystemTypes (build 26576233)
+        const int systemsCount = (int)IM_ARRAYSIZE(systems);
+        if (ui.sabotageSystemIndex < 0 || ui.sabotageSystemIndex >= systemsCount) ui.sabotageSystemIndex = 0;
         ImGui::SetNextItemWidth(200.f);
         ImGui::Combo("Sistema", &ui.sabotageSystemIndex, systems, IM_ARRAYSIZE(systems));
         ImGui::BeginDisabled(!ui.sabotageEnabled || !ui.rpcMasterEnabled);
-        if (ActionButton("Sabotar")) { game::ActionSabotage(systemIds[ui.sabotageSystemIndex], 128); }
+        if (ActionButton("Sabotar")) {
+            if (ui.sabotageSystemIndex >= 0 && ui.sabotageSystemIndex < systemsCount) game::ActionSabotage(systemIds[ui.sabotageSystemIndex], 128);
+        }
         ImGui::SameLine();
-        if (ActionButton("Reparar/Update")) { game::ActionRepair(systemIds[ui.sabotageSystemIndex]); }
+        if (ActionButton("Reparar/Update")) {
+            if (ui.sabotageSystemIndex >= 0 && ui.sabotageSystemIndex < systemsCount) game::ActionRepair(systemIds[ui.sabotageSystemIndex]);
+        }
         ImGui::EndDisabled();
 
         ImGui::Spacing();
@@ -964,10 +1018,14 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
         Toggle("Ativar controle de portas", &ui.doorsEnabled);
         const char* doors[] = { "Cafeteria", "Armazem", "Eletrica", "Enfermaria", "Motor Superior", "Motor Inferior", "Seguranca" };
         const uint8_t doorIds[] = { 2, 1, 7, 10, 4, 13, 11 };
+        const int doorsCount = (int)IM_ARRAYSIZE(doors);
+        if (ui.doorTypeIndex < 0 || ui.doorTypeIndex >= doorsCount) ui.doorTypeIndex = 0;
         ImGui::SetNextItemWidth(200.f);
         ImGui::Combo("Porta", &ui.doorTypeIndex, doors, IM_ARRAYSIZE(doors));
         ImGui::BeginDisabled(!ui.doorsEnabled || !ui.rpcMasterEnabled);
-        if (ActionButton("Fechar portas")) { game::ActionCloseDoors(doorIds[ui.doorTypeIndex]); }
+        if (ActionButton("Fechar portas")) {
+            if (ui.doorTypeIndex >= 0 && ui.doorTypeIndex < doorsCount) game::ActionCloseDoors(doorIds[ui.doorTypeIndex]);
+        }
         ImGui::EndDisabled();
         ImGui::TextDisabled("Portas/sabotagem dependem do mapa e do estado da sala.");
     }
@@ -989,12 +1047,15 @@ static void DrawMapaTab(const GameSnapshot& snap, UiState& ui) {
         }
         std::vector<const char*> voteC;
         for (auto& s : voteLabels) voteC.push_back(s.c_str());
-        if (ui.voteTargetIndex >= (int)voteC.size()) ui.voteTargetIndex = 0;
+        if (voteC.empty()) { voteC.push_back("Pular voto"); voteIds.clear(); voteIds.push_back(253); }
+        if (ui.voteTargetIndex < 0 || ui.voteTargetIndex >= (int)voteC.size()) ui.voteTargetIndex = 0;
         ImGui::SetNextItemWidth(220.f);
         ImGui::Combo("Voto", &ui.voteTargetIndex, voteC.data(), (int)voteC.size());
 
         ImGui::BeginDisabled(!ui.votingEnabled || !ui.rpcMasterEnabled);
-        if (ActionButton("Votar")) { game::ActionCastVote(voteIds[ui.voteTargetIndex]); }
+        if (ActionButton("Votar")) {
+            if (ui.voteTargetIndex >= 0 && ui.voteTargetIndex < (int)voteIds.size()) game::ActionCastVote(voteIds[ui.voteTargetIndex]);
+        }
         ImGui::SameLine();
         if (ActionButton("Pular (skip)")) { game::ActionSkipVote(); }
 

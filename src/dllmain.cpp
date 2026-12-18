@@ -30,7 +30,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     }
     pumkim::log::Info("GameAssembly.dll encontrado: 0x%p", ga);
 
-    for (int i = 0; i < 60 && !pumkim::il2cpp::Get().ready; ++i) {
+    for (int i = 0; i < 60 && !pumkim::il2cpp::Get().ready.load(std::memory_order_acquire); ++i) {
         if (pumkim::il2cpp::Init()) break;
         Sleep(500);
     }

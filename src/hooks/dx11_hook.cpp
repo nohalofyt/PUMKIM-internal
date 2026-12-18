@@ -51,7 +51,10 @@ static void CreateRenderTarget(IDXGISwapChain* swapChain) {
 }
 
 static LRESULT CALLBACK WndProcHook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (g_imguiInit.load() && !g_imguiBroken.load()) {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return oWndProc ? CallWindowProcW(oWndProc, hWnd, msg, wParam, lParam) : DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+    if (g_imguiInit.load(std::memory_order_acquire) && !g_imguiBroken.load(std::memory_order_acquire)) {
         // toggle menu (INSERT)
         if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
             {
@@ -64,15 +67,24 @@ static LRESULT CALLBACK WndProcHook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         bool menuOpen = false;
         { std::lock_guard<std::mutex> lk(GState().uiMutex()); menuOpen = GState().ui().menuOpen; }
         if (menuOpen) {
-            if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+            const bool handledByImgui = pumkim::safe::Run([&]() -> bool {
+                return ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam) != 0;
+            }, false);
+            if (handledByImgui)
                 return true;
             // block game input when menu open for clicks/keys that imgui wants
-            ImGuiIO& io = ImGui::GetIO();
-            if (io.WantCaptureMouse && (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) return true;
-            if (io.WantCaptureKeyboard && (msg >= WM_KEYFIRST && msg <= WM_KEYLAST)) return true;
+            bool wantCaptureMouse = false;
+            bool wantCaptureKeyboard = false;
+            pumkim::safe::Run([&]() {
+                ImGuiIO& io = ImGui::GetIO();
+                wantCaptureMouse = io.WantCaptureMouse;
+                wantCaptureKeyboard = io.WantCaptureKeyboard;
+            });
+            if (wantCaptureMouse && (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) return true;
+            if (wantCaptureKeyboard && (msg >= WM_KEYFIRST && msg <= WM_KEYLAST)) return true;
         }
     }
-    return CallWindowProcW(oWndProc, hWnd, msg, wParam, lParam);
+    return oWndProc ? CallWindowProcW(oWndProc, hWnd, msg, wParam, lParam) : DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
 static void InitImGui(IDXGISwapChain* swapChain) {
@@ -138,8 +150,9 @@ static void InitImGui(IDXGISwapChain* swapChain) {
 }
 
 static HRESULT __stdcall PresentHook(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags) {
-    if (g_shuttingDown.load()) return oPresent(swapChain, syncInterval, flags);
-    if (!oPresent) return DXGI_ERROR_INVALID_CALL;
+    if (g_shuttingDown.load(std::memory_order_acquire) || !oPresent) {
+        return oPresent ? oPresent(swapChain, syncInterval, flags) : (swapChain ? swapChain->Present(syncInterval, flags) : DXGI_ERROR_INVALID_CALL);
+    }
 
     if (!g_imguiInit.load() && !g_imguiBroken.load()) {
         const bool initOk = pumkim::safe::Run([&]() { InitImGui(swapChain); });
@@ -208,14 +221,22 @@ static HRESULT __stdcall PresentHook(IDXGISwapChain* swapChain, UINT syncInterva
 }
 
 static HRESULT __stdcall ResizeBuffersHook(IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT swapChainFlags) {
-    if (g_imguiInit.load() && !g_imguiBroken.load()) {
-        ImGui_ImplDX11_InvalidateDeviceObjects();
+    if (g_shuttingDown.load(std::memory_order_acquire) || !oResizeBuffers) {
+        return oResizeBuffers ? oResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags) : DXGI_ERROR_INVALID_CALL;
+    }
+    const bool canTouchImgui = g_imguiInit.load(std::memory_order_acquire) && !g_imguiBroken.load(std::memory_order_acquire);
+    if (canTouchImgui) {
+        pumkim::safe::Run([&]() {
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+        });
         CleanupRenderTarget();
     }
-    HRESULT hr = oResizeBuffers ? oResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags) : DXGI_ERROR_INVALID_CALL;
-    if (SUCCEEDED(hr) && g_imguiInit.load() && !g_imguiBroken.load()) {
+    HRESULT hr = oResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
+    if (SUCCEEDED(hr) && canTouchImgui && !g_shuttingDown.load(std::memory_order_acquire)) {
         CreateRenderTarget(swapChain);
-        ImGui_ImplDX11_CreateDeviceObjects();
+        pumkim::safe::Run([&]() {
+            ImGui_ImplDX11_CreateDeviceObjects();
+        });
     }
     return hr;
 }
@@ -295,29 +316,41 @@ bool Init() {
 }
 
 void Shutdown() {
-    g_shuttingDown.store(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    g_shuttingDown.store(true, std::memory_order_release);
 
+    // Deixa frames em voo terminarem antes de mexer em estado compartilhado.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // Remove hooks de DX11 primeiro para parar novas chamadas de Present/ResizeBuffers.
+    MH_DisableHook(MH_ALL_HOOKS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    MH_Uninitialize();
+
+    // Restaura WndProc somente depois que o Present parou de usar ImGui.
     if (oWndProc && g_hwnd) {
-        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
+        if (IsWindow(g_hwnd)) {
+            SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
+        }
         oWndProc = nullptr;
     }
 
-    if (g_imguiInit.load() && !g_imguiBroken.load()) {
+    if (g_imguiInit.load(std::memory_order_acquire) && !g_imguiBroken.load(std::memory_order_acquire)) {
         // Best effort only.
         pumkim::safe::Run([&]() {
             ImGui_ImplDX11_Shutdown();
             ImGui_ImplWin32_Shutdown();
             ImGui::DestroyContext();
         });
-        g_imguiInit.store(false);
+        g_imguiInit.store(false, std::memory_order_release);
     }
     CleanupRenderTarget();
     if (g_context) { g_context->Release(); g_context = nullptr; }
     if (g_device) { g_device->Release(); g_device = nullptr; }
+    g_hwnd = nullptr;
 
-    MH_DisableHook(MH_ALL_HOOKS);
-    MH_Uninitialize();
+    // Remove VEH por ultimo (depois que nenhum safe::Run deve mais acontecer).
+    pumkim::safe::RemoveHandler();
+
     log::Info("Hooks DX11 removidos.");
 }
 

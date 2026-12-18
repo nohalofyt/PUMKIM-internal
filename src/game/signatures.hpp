@@ -32,17 +32,19 @@ inline uintptr_t RVA(uintptr_t rva) {
 }
 
 // --- generic ---
+// RVA aponta para o corpo nativo no GameAssembly (IL2CPP). Por segurança passamos
+// MethodInfo* = nullptr como argumento final em todas as chamadas (slot padrão).
 template<typename Ret = void, typename... Args>
 inline Ret Call(uintptr_t rva, Args... args) {
-    using Fn = Ret(__fastcall*)(Args...);
+    using Fn = Ret(__fastcall*)(Args..., void*);
     auto addr = RVA(rva);
     if (!addr) { if constexpr (std::is_void_v<Ret>) return; else return Ret{}; }
     auto fn = reinterpret_cast<Fn>(addr);
     if constexpr (std::is_void_v<Ret>) {
-        pumkim::safe::Run([&]() { fn(args...); });
+        pumkim::safe::Run([&]() { fn(args..., nullptr); });
         return;
     } else {
-        return pumkim::safe::Run([&]() -> Ret { return fn(args...); }, Ret{});
+        return pumkim::safe::Run([&]() -> Ret { return fn(args..., nullptr); }, Ret{});
     }
 }
 
@@ -56,22 +58,22 @@ inline uint64_t PackVec2(const Vec2& v) {
     uint64_t p = 0; std::memcpy(&p, &v, sizeof(v)); return p;
 }
 
-// Hidden-return Vector3 (12 bytes) on MSVC x64: RCX = &ret, RDX = this
+// Hidden-return Vector3 (12 bytes) on MSVC x64: RCX = &ret, RDX = this, R8 = MethodInfo*
 inline Vec3 CallGetVec3(uintptr_t rva, void* self) {
-    using Fn = void(__fastcall*)(Vec3*, void*);
+    using Fn = void(__fastcall*)(Vec3*, void*, void*);
     Vec3 out{};
     auto addr = RVA(rva);
     if (!addr || !self) return out;
-    pumkim::safe::Run([&]() { reinterpret_cast<Fn>(addr)(&out, self); });
+    pumkim::safe::Run([&]() { reinterpret_cast<Fn>(addr)(&out, self, nullptr); });
     return out;
 }
 
 inline Vec2 CallGetVec2(uintptr_t rva, void* self) {
-    using Fn = uint64_t(__fastcall*)(void*);
+    using Fn = uint64_t(__fastcall*)(void*, void*);
     auto addr = RVA(rva);
     if (!addr || !self) return {};
     uint64_t packed = pumkim::safe::Run([&]() -> uint64_t {
-        return reinterpret_cast<Fn>(addr)(self);
+        return reinterpret_cast<Fn>(addr)(self, nullptr);
     }, uint64_t{0});
     return UnpackVec2(packed);
 }
@@ -89,10 +91,10 @@ inline Vec3 TransformGetPosition(void* transform) {
 }
 inline void TransformSetPosition(void* transform, const Vec3& pos) {
     // void set_position(Vector3 value) - 12-byte arg passed by pointer on MSVC x64
-    using Fn = void(__fastcall*)(void*, const Vec3*);
+    using Fn = void(__fastcall*)(void*, const Vec3*, void*);
     auto addr = RVA(amongus::off::method::Transform::set_position);
     if (!addr || !transform) return;
-    pumkim::safe::Run([&]() { reinterpret_cast<Fn>(addr)(transform, &pos); });
+    pumkim::safe::Run([&]() { reinterpret_cast<Fn>(addr)(transform, &pos, nullptr); });
 }
 inline float CameraGetOrthoSize(void* camera) {
     if (!camera) return 0.f;
